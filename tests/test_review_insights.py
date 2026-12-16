@@ -4,7 +4,20 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.schemas import InsightRequest
-from app.services.insights import ReviewInsightsService, validate_evidence_ids
+from app.services.insights import (
+    ProviderFallbackError,
+    RateLimitExceededError,
+    ReviewInsightsService,
+    validate_evidence_ids,
+)
+
+
+@pytest.fixture(autouse=True)
+def restore_insights_service() -> None:
+    """Menjaga app.state.insights_service tetap terisolasi antar-tes."""
+    original = app.state.insights_service
+    yield
+    app.state.insights_service = original
 
 
 class FakeLLM:
@@ -43,6 +56,16 @@ def test_unit_evidence_validation_rules() -> None:
     # Kasus ID berulang dalam satu tema harus ditolak
     with pytest.raises(ValueError):
         validate_evidence_ids(["R02", "R02"], allowed)
+
+    # Kasus tipe non-string, unhashable (dict), atau duplikat setelah normalisasi spasi harus ditolak (ValueError, bukan TypeError)
+    with pytest.raises(ValueError):
+        validate_evidence_ids(["R01", " R01 "], allowed)
+    with pytest.raises(ValueError):
+        validate_evidence_ids([123], allowed)  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        validate_evidence_ids([{"id": "R01"}], allowed)  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        validate_evidence_ids(["   "], allowed)
 
 
 def test_tc01_single_valid_review() -> None:
@@ -199,4 +222,65 @@ def test_tc07_twenty_valid_vs_twenty_one_reviews() -> None:
         json={"product_id": "P-21", "reviews": reviews_21},
     )
     assert r21.status_code == 422
-    assert fake.calls == 1 
+    assert fake.calls == 1
+
+
+def test_upstream_unhashable_evidence_and_too_many_themes_return_502() -> None:
+    """Bukti unhashable/non-string atau tema > 3 harus menghasilkan 502 (bukan 500)."""
+    unhashable_resp = json.dumps(
+        {"themes": [{"name": "Harga", "supporting_review_ids": [{"id": "R01"}]}]}
+    )
+    too_many_themes_resp = json.dumps(
+        {
+            "themes": [
+                {"name": "T1", "supporting_review_ids": ["R01"]},
+                {"name": "T2", "supporting_review_ids": ["R01"]},
+                {"name": "T3", "supporting_review_ids": ["R01"]},
+                {"name": "T4", "supporting_review_ids": ["R01"]},
+            ]
+        }
+    )
+    client, fake = create_client_with_fake([unhashable_resp, too_many_themes_resp])
+    payload = {
+        "product_id": "P-01",
+        "reviews": [{"review_id": "R01", "text": "Cukup baik"}],
+    }
+
+    r1 = client.post("/api/v1/review-insights", json=payload)
+    assert r1.status_code == 502
+    assert "traceback" not in r1.text.lower()
+
+    r2 = client.post("/api/v1/review-insights", json=payload)
+    assert r2.status_code == 502
+    assert "traceback" not in r2.text.lower()
+    assert fake.calls == 2
+
+
+def test_rate_limit_and_provider_fallback_error_mappings() -> None:
+    """Pemetaan error Hands-on 13: 429 untuk rate limit lokal dan 503 untuk provider fallback."""
+
+    class RaisingProvider:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def generate(self, payload: InsightRequest) -> str:
+            raise self._exc
+
+    payload = {
+        "product_id": "P-01",
+        "reviews": [{"review_id": "R01", "text": "Bagus"}],
+    }
+
+    app.state.insights_service = ReviewInsightsService(
+        provider=RaisingProvider(RateLimitExceededError("limit reached"))
+    )
+    res_429 = TestClient(app).post("/api/v1/review-insights", json=payload)
+    assert res_429.status_code == 429
+    assert res_429.json()["detail"] == "Local rate limit exceeded."
+
+    app.state.insights_service = ReviewInsightsService(
+        provider=RaisingProvider(ProviderFallbackError("upstream down"))
+    )
+    res_503 = TestClient(app).post("/api/v1/review-insights", json=payload)
+    assert res_503.status_code == 503
+    assert res_503.json()["detail"] == "Service temporarily unavailable."
