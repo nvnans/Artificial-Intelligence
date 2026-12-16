@@ -1,93 +1,62 @@
-from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-class FacilityReportInput(BaseModel):
-    """Skema satu laporan fasilitas bebas yang dikirim oleh petugas/klien."""
+class ReviewInput(BaseModel):
+    """Satu ulasan produk yang dikirimkan pada request."""
 
-    # ID unik laporan sumber (misalnya rep_101, rep_102, rep_103)
-    report_id: str = Field(min_length=1)
-    # Kanal opsional asal laporan (misalnya helpdesk_form atau chat)
-    channel: str | None = None
-    # Waktu pelaporan opsional dari sumber
-    reported_at: str | None = None
-    # Isi teks laporan bebas wajib ada dan tidak kosong
-    text: str = Field(min_length=1)
+    # Otomatis memangkas spasi di awal dan akhir string saat validasi
+    model_config = ConfigDict(str_strip_whitespace=True)
 
-    @field_validator("report_id", "text")
-    @classmethod
-    def reject_blank_required_fields(cls, value: str) -> str:
-        """Menolak string kosong atau yang hanya berisi spasi."""
-        # Memastikan nilai bukan hanya spasi sehingga input buruk langsung ditolak 422
-        if not value.strip():
-            raise ValueError("Field wajib tidak boleh kosong atau hanya berisi spasi")
-        return value
+    # Wajib berisi setelah trim spasi (menolak "" atau "   ")
+    review_id: str = Field(..., min_length=1, description="ID unik ulasan dalam request")
+    # Wajib berisi setelah trim spasi (menolak "" atau "   ")
+    text: str = Field(..., min_length=1, description="Isi teks ulasan produk")
 
 
-class FacilityInsightRequest(BaseModel):
-    """Skema body request untuk menyusun draf tiket fasilitas dalam cakupan tertentu."""
+class InsightRequest(BaseModel):
+    """Kontrak payload request untuk POST /api/v1/review-insights."""
 
-    # ID cakupan gedung/area/antrean fasilitas (misalnya LT-02)
-    facility_scope_id: str = Field(min_length=1)
-    # Minimal harus ada 1 laporan pada request yang diproses
-    reports: list[FacilityReportInput] = Field(min_length=1)
+    model_config = ConfigDict(str_strip_whitespace=True)
 
-    @field_validator("facility_scope_id")
-    @classmethod
-    def reject_blank_scope(cls, value: str) -> str:
-        """Menolak facility_scope_id yang hanya berisi spasi."""
-        if not value.strip():
-            raise ValueError("facility_scope_id tidak boleh kosong atau hanya berisi spasi")
-        return value
+    product_id: str = Field(..., min_length=1, description="ID produk yang dianalisis")
+    # Kontrak Hands-on 14 & Bootcamp 20: minimal 1 ulasan, maksimal 20 ulasan
+    reviews: list[ReviewInput] = Field(
+        ..., min_length=1, max_length=20, description="Daftar ulasan (1-20 item)"
+    )
 
-    @field_validator("reports")
-    @classmethod
-    def reject_duplicate_report_ids(cls, reports: list[FacilityReportInput]) -> list[FacilityReportInput]:
-        """Memastikan setiap report_id unik dalam satu request."""
+    @model_validator(mode="after")
+    def validate_unique_normalized_ids(self) -> "InsightRequest":
+        """Menolak review_id duplikat setelah proses strip/normalisasi spasi."""
         seen_ids: set[str] = set()
-        for report in reports:
-            if report.report_id in seen_ids:
-                raise ValueError(f"Duplikat report_id ditemukan: {report.report_id}")
-            seen_ids.add(report.report_id)
-        return reports
+        for review in self.reviews:
+            # Karena str_strip_whitespace=True aktif, 'R01' dan ' R01 ' sudah bernilai 'R01'
+            if review.review_id in seen_ids:
+                raise ValueError(f"Duplicate review_id '{review.review_id}' is not allowed.")
+            seen_ids.add(review.review_id)
+        return self
 
 
-class DraftTicketItem(BaseModel):
-    """Skema draf tiket / kelompok tema fasilitas untuk diperiksa petugas helpdesk."""
+class Theme(BaseModel):
+    """Satu tema hasil analisis beserta ID ulasan bukti pendukung."""
 
-    # Lokasi pasti jika jelas; bernilai None jika ambigu
-    location: str | None = None
-    # Label kategori fasilitas singkat untuk diperiksa petugas
-    category: str = Field(min_length=1)
-    # Ringkasan netral isi laporan tanpa menambah fakta baru
-    summary: str = Field(min_length=1)
-    # Minimal satu ID laporan sumber yang valid dari request
-    supporting_report_ids: list[str] = Field(min_length=1)
-    # Pertanyaan klarifikasi opsional jika lokasi ambigu / membutuhkan konfirmasi petugas
-    clarification_prompt: str | None = None
+    name: str = Field(..., min_length=1, description="Nama tema")
+    supporting_review_ids: list[str] = Field(
+        ..., min_length=1, description="Daftar ID bukti non-kosong"
+    )
 
-
-class FacilityInsightResponse(BaseModel):
-    """Kontrak respons sukses endpoint draf tiket fasilitas (dipertahankan dari Hands-on 12)."""
-
-    # ID cakupan fasilitas yang divalidasi dari request
-    facility_scope_id: str
-    # Daftar draf tiket/tema (maksimal 3 item)
-    items: list[DraftTicketItem] = Field(max_length=3)
-    # Status hasil analisis
-    summary_status: Literal["ok", "needs_review", "completed"]
-    # ID pelacakan request yang sama di route, service, dan adapter
-    request_id: str | None = None
+    @field_validator("supporting_review_ids")
+    @classmethod
+    def validate_non_empty_ids(cls, ids: list[str]) -> list[str]:
+        """Memastikan setiap ID bukti tidak kosong setelah di-strip."""
+        cleaned = [item.strip() for item in ids if isinstance(item, str) and item.strip()]
+        if len(cleaned) != len(ids) or not cleaned:
+            raise ValueError("supporting_review_ids must contain non-empty review IDs.")
+        return cleaned
 
 
-class FallbackInsightResponse(BaseModel):
-    """Kontrak respons jujur saat layanan analisis gagal/tidak tersedia (tanpa tema palsu)."""
+class InsightResponse(BaseModel):
+    """Kontrak respons akhir endpoint POST /api/v1/review-insights."""
 
-    # Kode error terstruktur untuk klien
-    error: str
-    # Pesan aman bahwa analisis belum tersedia
-    message: str
-    # Correlation ID untuk pelacakan insiden
-    request_id: str
-    # Ulasan asli tetap disertakan agar petugas tetap bisa membaca tanpa AI
-    raw_reports: list[FacilityReportInput] 
+    product_id: str = Field(..., min_length=1)
+    themes: list[Theme] = Field(default_factory=list, max_length=3)
+    summary_status: str = Field(default="completed", min_length=1) 
