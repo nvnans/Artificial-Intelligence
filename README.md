@@ -40,6 +40,22 @@ python -m uvicorn app.main:app --reload --port 8000
 
 Dokumentasi interaktif tersedia di `http://127.0.0.1:8000/docs` pada endpoint `POST /api/v1/review-insights`.
 
+Untuk integrasi Hands-on 15, jalankan backend pada port `8001`:
+
+```powershell
+python -m uvicorn app.main:app --reload --port 8001
+```
+
+Kemudian jalankan frontend React pada terminal terpisah:
+
+```powershell
+cd review-ui
+npm install
+npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
+```
+
+Buka `http://127.0.0.1:5173`.
+
 ## Menjalankan Test Suite Lokal
 
 Suite pengujian menggunakan `FakeLLM` sehingga berjalan deterministik tanpa API key dan tanpa koneksi ke Ollama Cloud:
@@ -58,3 +74,4 @@ python -m pytest -v
 
 * **`hands-on 13`** — Menambahkan kebijakan reliabilitas pada adapter LLM (`app/clients/llm.py`), batas timeout & budget waktu, *token bucket*, *telemetry* tersanitasi, pemetaan status `429`/`502`/`503`, serta laporan simulasi pada [reliability_policy.md](reliability_policy.md) dan [hands-on_13_report.md](hands-on_13_report.md).
 * **`hands-on 14`** — Memperkuat kontrak `POST /api/v1/review-insights` (`1–20` ulasan, normalisasi & keunikan `review_id`, *evidence guard* ketat termasuk penjagaan tipe non-string/unhashable), membangun test suite lokal `pytest` + `TestClient` + `FakeLLM` (`10 passed`), menyusun pemetaan acceptance criteria, penilaian semantik manual, dan temuan review mandiri. Bukti pengujian dan laporan lengkap tersedia di [docs/hands-on_14.md](docs/hands-on_14.md).
+* **`hands-on 15`** — Menghubungkan React + TypeScript dengan FastAPI melalui `POST /api/v1/review-insights`, termasuk form `product_id` dan R01-R03, state union `idle/loading/success/error`, validasi lokal, pemetaan HTTP `422/502/503/429`, pemetaan kegagalan koneksi, pencocokan sumber ulasan, CORS spesifik, serta dokumentasi bukti browser/build/test pada [docs/hands-on_15.md](docs/hands-on_15.md).

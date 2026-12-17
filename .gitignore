@@ -3,3 +3,5 @@ __pycache__/
 *.py[cod]
 .env
 .pytest_cache/
+review-ui/node_modules/
+review-ui/dist/

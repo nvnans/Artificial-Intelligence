@@ -1,4 +1,5 @@
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.schemas import InsightRequest, InsightResponse
 from app.services.insights import (
@@ -17,6 +18,12 @@ class DefaultUnavailableProvider:
 
 
 app = FastAPI(title="Product Review Insights API", version="0.2.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:5173"],
+    allow_methods=["POST"],
+    allow_headers=["Content-Type"],
+)
 # Simpan instance service di app.state agar mudah diganti saat test menggunakan FakeLLM
 app.state.insights_service = ReviewInsightsService(provider=DefaultUnavailableProvider())
 
