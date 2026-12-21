@@ -2,12 +2,14 @@ import type { InsightRequest, InsightResponse } from '../types'
 
 const API_URL = 'http://127.0.0.1:8001/api/v1/review-insights'
 
+// Satu pintu request agar URL, kontrak, dan pemetaan error tidak tersebar di komponen.
 export async function postInsights(
   request: InsightRequest,
 ): Promise<InsightResponse> {
   let response: Response
 
   try {
+    // Fetch hanya reject untuk kegagalan jaringan; error HTTP diperiksa di bawah.
     response = await fetch(API_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -20,6 +22,7 @@ export async function postInsights(
   }
 
   if (!response.ok) {
+    // Terjemahkan status API menjadi petunjuk yang bisa dilakukan pengguna.
     if (response.status === 422) {
       throw new Error('Periksa product_id, isi ulasan, dan ID ulasan.')
     }
@@ -36,6 +39,7 @@ export async function postInsights(
   }
 
   try {
+    // JSON adalah input tak tepercaya; cek struktur minimum sebelum UI menggunakannya.
     const data = await response.json()
     if (
       typeof data?.product_id !== 'string' ||

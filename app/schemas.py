@@ -59,4 +59,26 @@ class InsightResponse(BaseModel):
 
     product_id: str = Field(..., min_length=1)
     themes: list[Theme] = Field(default_factory=list, max_length=3)
-    summary_status: str = Field(default="completed", min_length=1) 
+    summary_status: str = Field(default="completed", min_length=1)
+
+
+class ConversationRequest(BaseModel):
+    """Kontrak untuk satu giliran pada endpoint percakapan Review Insights."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    session_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description="UUID sesi dari respons sebelumnya; null untuk sesi baru",
+    )
+    message: str = Field(..., min_length=1, description="Pesan pengguna saat ini")
+    # Context wajib pada giliran awal dan ditolak pada giliran lanjutan oleh route.
+    context: InsightRequest | None = None
+
+
+class ConversationResponse(BaseModel):
+    """Jawaban percakapan beserta ID sesi untuk melanjutkan giliran berikutnya."""
+
+    session_id: str = Field(..., min_length=1)
+    reply: str = Field(..., min_length=1)

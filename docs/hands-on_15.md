@@ -23,8 +23,14 @@ Tidak ada provider key atau data rahasia yang ditambahkan ke frontend.
 Backend:
 
 ```powershell
+$env:OLLAMA_API_KEY = "API_KEY_ANDA"
+$env:OLLAMA_MODEL = "NAMA_MODEL_OLLAMA"
 python -m uvicorn app.main:app --reload --port 8001
 ```
+
+Atur kedua environment variable di terminal PowerShell yang sama sebelum
+menjalankan backend. `app.main` menghubungkan service ke adapter Ollama Cloud;
+key dan model dibaca dari environment, bukan disimpan di source code.
 
 Frontend:
 
@@ -50,10 +56,10 @@ python -m pytest -q
 
 - `npm run build`: berhasil; Vite menghasilkan `dist/index.html` dan aset bundle.
 - `python -m pytest -q` menggunakan virtual environment proyek:
-  `10 passed, 1 warning`.
+  `11 passed, 1 warning`.
 - Warning pytest berasal dari deprecation pada TestClient/`httpx` bawaan FastAPI dan tidak menggagalkan tes.
-- Backend tidak memuat provider default aktif, sehingga server biasa akan mengembalikan 503 bila provider Ollama Cloud/FakeLLM belum dikonfigurasi. Alur sukses telah dibuktikan terpisah oleh suite FakeLLM pada Hands-on 14.
-- Smoke check lokal: frontend `http://127.0.0.1:5173` merespons 200, preflight CORS untuk origin yang sama merespons 200 dengan `access-control-allow-origin: http://127.0.0.1:5173`, ulasan berisi spasi menghasilkan 422, dan payload valid mencapai backend lalu menghasilkan 503 pada provider default yang belum dikonfigurasi.
+- Backend menggunakan adapter Ollama Cloud. Request valid membutuhkan `OLLAMA_API_KEY` dan `OLLAMA_MODEL` yang valid; kegagalan konfigurasi atau upstream dipetakan menjadi 503, sedangkan rate limit upstream menjadi 429. Alur sukses lokal diuji melalui FakeLLM agar tidak membutuhkan jaringan atau API key.
+- Integrasi langsung dengan Ollama Cloud memerlukan key dan model yang aktif; tes lokal tidak mengirim request ke layanan eksternal.
 
 ## Kontrak Browser ke Backend
 
@@ -94,8 +100,8 @@ Kontrak respons 200:
 | ID duplikat | HTTP 422, pesan validasi, isi form tetap tersedia | Pydantic menolak `review_id` duplikat sebelum provider dipanggil |
 | Backend dihentikan | Pesan koneksi, tidak ada status HTTP, isi form tetap tersedia | `fetch()` menolak dan API client memetakan kegagalan ke pesan koneksi |
 | Provider/upstream gagal | HTTP 502 | API client menampilkan bahwa hasil analisis tidak dapat diproses |
-| Provider tidak tersedia | HTTP 503 | API client menampilkan bahwa analisis sedang tidak tersedia |
-| Rate limit | HTTP 429 | API client meminta pengguna mencoba lagi nanti |
+| Kredensial/upstream tidak tersedia | HTTP 503 | API client menampilkan bahwa analisis sedang tidak tersedia |
+| Rate limit upstream | HTTP 429 | API client meminta pengguna mencoba lagi nanti |
 
 Gunakan Network tab dengan filter Fetch/XHR untuk memeriksa method, URL, payload,
 status, dan response. Gunakan Console untuk mengecek CORS atau JavaScript error.

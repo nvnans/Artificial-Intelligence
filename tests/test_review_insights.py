@@ -1,7 +1,10 @@
 import json
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 
+from app import main as main_module
 from app.main import app
 from app.schemas import InsightRequest
 from app.services.insights import (
@@ -96,6 +99,32 @@ def test_tc01_single_valid_review() -> None:
     assert data["summary_status"] == "completed"
     assert data["themes"][0]["supporting_review_ids"] == ["R01"]
     assert fake.calls == 1
+
+
+def test_ollama_provider_sends_reviews_to_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provider default meneruskan ulasan ke adapter tanpa memanggil jaringan saat dites."""
+    captured: dict[str, object] = {}
+    expected_output = '{"themes":[]}'
+
+    def fake_call_model(messages: list[dict[str, str]], *, request_id: str) -> SimpleNamespace:
+        captured["messages"] = messages
+        captured["request_id"] = request_id
+        return SimpleNamespace(content=expected_output)
+
+    monkeypatch.setattr(main_module, "call_model_with_retry", fake_call_model)
+    request = InsightRequest(
+        product_id="P-01",
+        reviews=[{"review_id": "R01", "text": "Pengiriman cepat"}],
+    )
+
+    result = main_module.OllamaCloudProvider().generate(request)
+
+    assert result == expected_output
+    assert json.loads(captured["messages"][1]["content"]) == {
+        "product_id": "P-01",
+        "reviews": [{"review_id": "R01", "text": "Pengiriman cepat"}],
+    }
+    assert str(captured["request_id"]).startswith("review-insights-")
 
 
 def test_tc02_empty_reviews_returns_422_without_calling_fake() -> None:
