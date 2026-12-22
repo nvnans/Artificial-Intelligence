@@ -82,3 +82,5 @@ class ConversationResponse(BaseModel):
 
     session_id: str = Field(..., min_length=1)
     reply: str = Field(..., min_length=1)
+    topics: list[str] = Field(default_factory=list)
+    source: str | None = None

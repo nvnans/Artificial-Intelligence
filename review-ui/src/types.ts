@@ -33,12 +33,15 @@ export type ConversationRequest = {
 export type ConversationResponse = {
   session_id: string
   reply: string
+  topics: string[]
+  source: 'product_reviews' | 'facility_reports' | 'mixed' | null
 }
 
 export type ConversationTurn = {
   role: 'user' | 'assistant'
   content: string
-  theme?: string
+  topics?: string[]
+  source?: 'product_reviews' | 'facility_reports' | 'mixed'
 }
 
 export type ConversationUiState =

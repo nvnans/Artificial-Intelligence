@@ -1,14 +1,24 @@
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.conversation import ConversationContext, ConversationSession
+from app.conversation import (
+    ConversationContext,
+    ConversationReply,
+    ConversationSession,
+    OllamaConversationResponder,
+)
 from app.main import app, get_conversation_user_id
 from app.schemas import InsightRequest
-from app.services.insights import ReviewInsightsService
+from app.services.insights import (
+    InvalidCandidateOutputError,
+    ProviderFallbackError,
+    ReviewInsightsService,
+)
 
 
 THEMES = [
@@ -31,16 +41,229 @@ class RecordingResponder:
         self.contexts: list[ConversationContext] = []
         self.fail = False
 
-    def generate(self, context: ConversationContext) -> str:
+    def generate(self, context: ConversationContext) -> ConversationReply:
         if self.fail:
             raise RuntimeError("Responder unavailable")
         self.contexts.append(context)
-        clarification = context["clarification"]
-        if clarification:
-            return clarification
-        theme = context["active_state"]["active_theme"]
-        evidence = context["active_state"]["evidence_ids"]
-        return f"{theme}: {', '.join(evidence)}"
+        message = context["current_message"]["content"].casefold()
+        selected = [
+            topic
+            for topic in context["available_topics"]
+            if topic["name"].casefold() in message
+        ]
+        if not selected:
+            selected = [
+                topic
+                for topic in context["available_topics"]
+                if topic["name"] in context["active_state"]["active_topics"]
+            ]
+        if not selected:
+            selected = context["available_topics"][:1]
+        topics = tuple(topic["name"] for topic in selected)
+        evidence_ids = tuple(
+            dict.fromkeys(
+                evidence["evidence_id"]
+                for topic in selected
+                for evidence in topic["evidence"]
+            )
+        )
+        sources = {topic["source"] for topic in selected}
+        source = next(iter(sources)) if len(sources) == 1 else "mixed"
+        return ConversationReply(
+            text=f"{', '.join(topics)}: {', '.join(evidence_ids)}",
+            topics=topics,
+            source=source,
+            evidence_ids=evidence_ids,
+        )
+
+
+def responder_context(
+    message: str = "Apa penyebab keterlambatan?",
+) -> ConversationContext:
+    return {
+        "trusted_instructions": "Jawab sesuai context.",
+        "summary": None,
+        "active_state": {
+            "active_topics": [],
+            "evidence_ids": ["R01"],
+        },
+        "history": [],
+        "current_message": {"role": "user", "content": message},
+        "product_id": "P-01",
+        "facility_scope_id": "LT-02",
+        "available_topics": [
+            {
+                "topic_id": "review:1",
+                "source": "product_reviews",
+                "name": "Pengiriman",
+                "evidence": [
+                    {"evidence_id": "R01", "text": "Pesanan terlambat."}
+                ],
+            },
+            {
+                "topic_id": "facility:leak",
+                "source": "facility_reports",
+                "name": "Kebocoran air / Ruang bocor",
+                "evidence": [
+                    {
+                        "evidence_id": "rep_102",
+                        "text": "Ada kebocoran air di Ruang Rapat Melati dekat plafon.",
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def test_ollama_responder_answers_relevant_questions(monkeypatch) -> None:
+    responses = iter(
+        [
+            SimpleNamespace(
+                content='{"decision":"answer","topic_ids":["review:1"],"clarification":""}'
+            ),
+            SimpleNamespace(content='{"reply":"Pesanan tiba terlambat."}'),
+        ]
+    )
+    monkeypatch.setattr(
+        "app.conversation.call_model_with_retry",
+        lambda *_args, **_kwargs: next(responses),
+    )
+
+    result = OllamaConversationResponder().generate(responder_context())
+
+    assert result.text == "Pesanan tiba terlambat."
+    assert result.topics == ("Pengiriman",)
+    assert result.source == "product_reviews"
+
+
+def test_ollama_responder_returns_fixed_reply_for_off_topic_questions(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.conversation.call_model_with_retry",
+        lambda *_args, **_kwargs: pytest.fail("Probe-only text must skip the model"),
+    )
+
+    result = OllamaConversationResponder().generate(
+        responder_context("tes tes")
+    )
+
+    assert result.text == "pertanyaan tidak sesuai"
+    assert result.topics == ()
+
+
+def test_ollama_responder_accepts_paraphrased_product_question(monkeypatch) -> None:
+    responses = iter(
+        [
+            SimpleNamespace(
+                content='{"decision":"answer","topic_ids":["review:1"],"clarification":""}'
+            ),
+            SimpleNamespace(content='{"reply":"Status pelacakan sempat tidak berubah."}'),
+        ]
+    )
+    monkeypatch.setattr(
+        "app.conversation.call_model_with_retry",
+        lambda *_args, **_kwargs: next(responses),
+    )
+
+    result = OllamaConversationResponder().generate(
+        responder_context("Kok paketnya nyampe telat ya?")
+    )
+
+    assert result.text == "Status pelacakan sempat tidak berubah."
+    assert result.topics == ("Pengiriman",)
+
+
+def test_ollama_responder_routes_facility_question_to_report_evidence(
+    monkeypatch,
+) -> None:
+    responses = iter(
+        [
+            SimpleNamespace(
+                content='{"decision":"answer","topic_ids":["facility:leak"],"clarification":""}'
+            ),
+            SimpleNamespace(
+                content='{"reply":"Laporan rep_102 dan rep_103 menyebut plafon bocor di Ruang Rapat Melati."}'
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        "app.conversation.call_model_with_retry",
+        lambda *_args, **_kwargs: next(responses),
+    )
+
+    result = OllamaConversationResponder().generate(
+        responder_context("Di ruangan mana air menetes dari plafon?")
+    )
+
+    assert result.topics == ("Kebocoran air / Ruang bocor",)
+    assert result.source == "facility_reports"
+    assert result.evidence_ids == ("rep_102",)
+
+
+def test_ollama_responder_returns_clarification_for_ambiguous_topic(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.conversation.call_model_with_retry",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            content=(
+                '{"decision":"clarify","topic_ids":["facility:ambiguous-location"],'
+                '"clarification":"Lampu mati di Ruang Rapat Melati atau Pantry Lt. 3?"}'
+            )
+        ),
+    )
+
+    context = responder_context("Di ruangan mana lampunya mati?")
+    context["available_topics"].append(
+        {
+            "topic_id": "facility:ambiguous-location",
+            "source": "facility_reports",
+            "name": "Lokasi lampu mati belum jelas",
+            "evidence": [
+                {
+                    "evidence_id": "rep_204",
+                    "text": (
+                        "Tadi lewat Ruang Rapat Melati sama Ruang Pantry Lt. 3, "
+                        "lampunya mati, tapi belum sempat cek di ruangan mana."
+                    ),
+                }
+            ],
+        }
+    )
+
+    result = OllamaConversationResponder().generate(context)
+
+    assert result.text == "Lampu mati di Ruang Rapat Melati atau Pantry Lt. 3?"
+    assert result.evidence_ids == ("rep_204",)
+
+
+def test_ollama_responder_rejects_invalid_model_response(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.conversation.call_model_with_retry",
+        lambda *_args, **_kwargs: SimpleNamespace(content="not JSON"),
+    )
+
+    with pytest.raises(InvalidCandidateOutputError, match="not valid JSON"):
+        OllamaConversationResponder().generate(responder_context())
+
+
+def test_ollama_responder_rejects_unrecognized_topic_id(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.conversation.call_model_with_retry",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            content=(
+                '{"decision":"answer","topic_ids":["invented-topic"],'
+                '"clarification":""}'
+            )
+        ),
+    )
+
+    with pytest.raises(
+        InvalidCandidateOutputError,
+        match="invalid decision or topic IDs",
+    ):
+        OllamaConversationResponder().generate(responder_context())
 
 
 @pytest.fixture
@@ -98,12 +321,10 @@ def test_two_turn_conversation_reuses_session_and_theme_state(client_and_respond
 
     assert second.status_code == 200
     assert second.json()["session_id"] == session_id
-    context = responder.contexts[-1]
-    assert context["active_state"] == {
-        "active_theme": "Pengiriman",
-        "evidence_ids": ["R01", "R03"],
-    }
     session = app.state.conversation_sessions[session_id]
+    assert session.active_topics == ["Pengiriman"]
+    assert session.evidence_ids == ["R01", "R03"]
+    assert len(responder.contexts[-1]["available_topics"]) >= 4
     assert [turn["role"] for turn in session.history] == [
         "user",
         "assistant",
@@ -139,7 +360,7 @@ def test_new_session_requires_context_and_followup_rejects_context(
     assert blank_message.status_code == 422
 
 
-def test_ambiguous_theme_requests_clarification_without_guessing(
+def test_question_can_reference_multiple_topics_without_manual_selection(
     client_and_responder,
 ) -> None:
     client, responder = client_and_responder
@@ -149,15 +370,9 @@ def test_ambiguous_theme_requests_clarification_without_guessing(
     )
 
     assert response.status_code == 200
-    assert "belum jelas" in response.json()["reply"]
+    assert set(response.json()["topics"]) == {"Pengiriman", "Kemasan"}
     context = responder.contexts[0]
-    assert context["active_state"]["active_theme"] is None
-    assert context["clarification"] is not None
-    assert [item["review_id"] for item in context["evidence"]] == [
-        "R01",
-        "R03",
-        "R02",
-    ]
+    assert len(context["available_topics"]) >= 4
 
 
 def test_context_keeps_two_recent_pairs_and_summarizes_validated_state(
@@ -187,9 +402,7 @@ def test_context_keeps_two_recent_pairs_and_summarizes_validated_state(
         "user",
         "assistant",
     ]
-    assert context["summary"] == (
-        "Tema aktif: Pengiriman; ID bukti tervalidasi: R01, R03."
-    )
+    assert context["summary"] == "Topik terakhir: Pengiriman."
 
 
 def test_foreign_expired_and_unknown_sessions_return_not_found(client_and_responder) -> None:
@@ -267,3 +480,21 @@ def test_responder_failure_does_not_commit_new_session_or_history(
     )
     assert followup.status_code == 500
     assert session.history == history_before
+
+
+def test_conversation_provider_error_is_mapped_to_service_unavailable(
+    client_and_responder,
+) -> None:
+    client, _ = client_and_responder
+
+    class UnavailableResponder:
+        def generate(self, _context: ConversationContext) -> ConversationReply:
+            raise ProviderFallbackError("Ollama Cloud request failed.")
+
+    app.state.conversation_responder = UnavailableResponder()
+    response = client.post(
+        "/api/v1/review-insights/conversation",
+        json=first_turn(),
+    )
+
+    assert response.status_code == 503

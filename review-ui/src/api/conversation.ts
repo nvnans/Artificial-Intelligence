@@ -32,10 +32,10 @@ export async function postConversation(
       throw new Error('Permintaan terlalu sering. Tunggu sebentar lalu coba lagi.')
     }
     if (response.status === 502) {
-      throw new Error('Analisis ulasan tidak dapat diproses. Coba lagi nanti.')
+      throw new Error('Respons AI tidak dapat diproses. Coba lagi nanti.')
     }
     if (response.status === 503) {
-      throw new Error('Analisis sedang tidak tersedia. Coba lagi nanti.')
+      throw new Error('Layanan AI sementara tidak tersedia. Coba lagi nanti.')
     }
     throw new Error(`Permintaan gagal dengan status HTTP ${response.status}.`)
   }
@@ -45,7 +45,15 @@ export async function postConversation(
     if (
       typeof data?.session_id !== 'string' ||
       typeof data?.reply !== 'string' ||
-      !data.reply.trim()
+      !data.reply.trim() ||
+      !Array.isArray(data?.topics) ||
+      !data.topics.every((topic: unknown) => typeof topic === 'string') ||
+      !(
+        data.source === null ||
+        data.source === 'product_reviews' ||
+        data.source === 'facility_reports' ||
+        data.source === 'mixed'
+      )
     ) {
       throw new Error('Invalid response shape')
     }

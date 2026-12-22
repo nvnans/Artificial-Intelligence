@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timedelta, timezone
-from typing import cast
+from typing import NoReturn, cast
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -10,7 +10,7 @@ from app.clients.llm import LLMClientError, call_model_with_retry
 from app.conversation import (
     ConversationResponder,
     ConversationSession,
-    DeterministicConversationResponder,
+    OllamaConversationResponder,
     prepare_conversation_context,
 )
 from app.schemas import (
@@ -79,7 +79,7 @@ app.add_middleware(
 app.state.insights_service = ReviewInsightsService(provider=OllamaCloudProvider())
 # Penyimpanan demo process-local; sesi hilang ketika proses backend dimulai ulang.
 app.state.conversation_sessions = {}
-app.state.conversation_responder = DeterministicConversationResponder()
+app.state.conversation_responder = OllamaConversationResponder()
 SESSION_TTL = timedelta(minutes=30)
 
 
@@ -98,7 +98,7 @@ def get_conversation_user_id() -> str:
     return "local-demo-user"
 
 
-def raise_insights_http_error(exc: Exception) -> None:
+def raise_insights_http_error(exc: Exception) -> NoReturn:
     """Gunakan pemetaan error endpoint one-shot yang sama untuk analisis awal sesi."""
     if isinstance(exc, RateLimitExceededError):
         raise HTTPException(
@@ -201,23 +201,33 @@ def create_review_insights_conversation(
                 detail="Conversation session not found.",
             )
 
-    context, active_theme, evidence_ids = prepare_conversation_context(
-        session,
-        body.message,
-    )
+    context = prepare_conversation_context(session, body.message)
     # History dan working state baru ditulis setelah responder sukses membentuk reply.
-    reply = responder.generate(context)
+    try:
+        result = responder.generate(context)
+    except (
+        RateLimitExceededError,
+        ProviderFallbackError,
+        InvalidCandidateOutputError,
+    ) as exc:
+        raise_insights_http_error(exc)
 
     session.history.extend(
         [
             {"role": "user", "content": body.message},
-            {"role": "assistant", "content": reply},
+            {"role": "assistant", "content": result.text},
         ]
     )
-    session.active_theme = active_theme
-    session.evidence_ids = evidence_ids
+    if result.topics:
+        session.active_topics = list(result.topics)
+        session.evidence_ids = list(result.evidence_ids)
     session.summary = context["summary"]
     session.expires_at = now + SESSION_TTL
     sessions[session_id] = session
 
-    return ConversationResponse(session_id=session_id, reply=reply)
+    return ConversationResponse(
+        session_id=session_id,
+        reply=result.text,
+        topics=list(result.topics),
+        source=result.source,
+    )

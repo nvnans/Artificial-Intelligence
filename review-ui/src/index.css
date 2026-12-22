@@ -1,7 +1,8 @@
 :root {
+  color-scheme: dark;
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #172033;
-  background: #eef2ff;
+  color: #e5e7eb;
+  background: #080d18;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }

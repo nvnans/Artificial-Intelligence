@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { postConversation } from './api/conversation'
 import { postInsights } from './api/insights'
 import type {
@@ -14,18 +14,25 @@ function App() {
   // Draft lokal tetap tersimpan saat request gagal agar pengguna bisa mencoba lagi.
   const [productId, setProductId] = useState('P-01')
   const [drafts, setDrafts] = useState([
-    'Pengiriman cepat',
-    'Kemasan rapi',
-    'Paket terlambat',
+    'Sejak pagi ini lampu di Ruang Rapat Melati tidak menyala. Sakelar sudah dicoba beberapa kali, tetapi lampu tetap mati, sementara lampu di lorong luar masih menyala. Ruangan menjadi cukup gelap untuk dipakai rapat. Belum ada yang membongkar sakelar atau panel listrik; mohon petugas memeriksa sumber gangguannya sebelum jadwal rapat berikutnya.',
+    'Di Ruang Rapat Melati terlihat rembesan air di bagian plafon dekat meja rapat. Awalnya hanya tampak noda lembap, tetapi semakin siang terlihat tetesan kecil. Saya tidak tahu apakah sumbernya dari pipa atau bagian atap, jadi belum berani menyimpulkan penyebabnya. Mohon dicek agar area dan peralatan di bawahnya tidak terkena air.',
+    'Plafon di Ruang Rapat Melati tampak bocor dan airnya sudah menetes ke meja. Saya memindahkan dokumen yang ada di sana supaya tidak basah, tetapi permukaan meja masih lembap dan tetesan terus muncul saat saya meninggalkan ruangan. Saya belum tahu sumber kebocorannya. Mohon petugas memeriksa plafon dan mengamankan area sebelum ruangan dipakai lagi.',
   ])
   const [state, setState] = useState<RequestState>({ status: 'idle' })
   const [validationMessage, setValidationMessage] = useState('')
   const [sessionId, setSessionId] = useState<string | null>(null)
-  const [selectedTheme, setSelectedTheme] = useState('')
   const [conversationQuestion, setConversationQuestion] = useState('')
   const [conversationTurns, setConversationTurns] = useState<ConversationTurn[]>([])
   const [conversationState, setConversationState] =
     useState<ConversationUiState>({ status: 'idle' })
+  const chatHistoryRef = useRef<HTMLOListElement>(null)
+
+  useEffect(() => {
+    const history = chatHistoryRef.current
+    if (history) {
+      history.scrollTop = history.scrollHeight
+    }
+  }, [conversationTurns, conversationState.status])
 
   const updateDraft = (index: number, value: string) => {
     // Ubah hanya field yang diedit tanpa mengganti isi kolom lain.
@@ -73,7 +80,6 @@ function App() {
     try {
       const data = await postInsights(buildInsightRequest())
       setState({ status: 'success', data })
-      setSelectedTheme(data.themes[0]?.name ?? '')
       setSessionId(null)
       setConversationTurns([])
       setConversationState({ status: 'idle' })
@@ -110,20 +116,10 @@ function App() {
       })
       return
     }
-    if (!selectedTheme) {
-      setConversationState({
-        status: 'error',
-        message: 'Pilih tema yang akan dibahas terlebih dahulu.',
-      })
-      return
-    }
-
     const userMessage = conversationQuestion.trim()
-    // Nama tema eksplisit menjaga working state selaras dengan pilihan pengguna.
-    const message = `Tema pilihan: ${selectedTheme}. ${userMessage}`
     const request: ConversationRequest = {
       session_id: sessionId,
-      message,
+      message: userMessage,
     }
     if (sessionId === null) {
       request.context = buildInsightRequest()
@@ -135,7 +131,12 @@ function App() {
       setSessionId(data.session_id)
       setConversationTurns((current) => [
         ...current,
-        { role: 'user', content: userMessage, theme: selectedTheme },
+        {
+          role: 'user',
+          content: userMessage,
+          topics: data.topics,
+          source: data.source ?? undefined,
+        },
         { role: 'assistant', content: data.reply },
       ])
       setConversationQuestion('')
@@ -176,9 +177,10 @@ function App() {
           {drafts.map((draft, index) => (
             <label key={`R0${index + 1}`}>
               R0{index + 1}
-              <input
+              <textarea
                 value={draft}
                 onChange={(event) => updateDraft(index, event.target.value)}
+                rows={4}
                 disabled={
                   state.status === 'loading' ||
                   conversationState.status === 'loading'
@@ -264,77 +266,67 @@ function App() {
                   Percakapan baru
                 </button>
               </div>
-              <p className="conversation-help">
-                Pilih tema dan tanyakan bukti atau penjelasan. Sesi baru mengirim
-                ulang context ulasan yang sedang ditampilkan.
-              </p>
-              <form onSubmit={handleConversationSubmit}>
-                <label>
-                  Tema yang dibahas
-                  <select
-                    value={selectedTheme}
-                    onChange={(event) => setSelectedTheme(event.target.value)}
-                    disabled={
-                      conversationState.status === 'loading' ||
-                      state.data.themes.length === 0
-                    }
-                  >
-                    {state.data.themes.map((theme) => (
-                      <option key={theme.name} value={theme.name}>
-                        {theme.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Pertanyaan
-                  <textarea
-                    value={conversationQuestion}
-                    onChange={(event) =>
-                      setConversationQuestion(event.target.value)
-                    }
-                    placeholder="Contoh: Ulasan mana yang mendukung tema itu?"
-                    disabled={conversationState.status === 'loading'}
-                  />
-                </label>
-                {conversationState.status === 'error' && (
-                  <p className="error" role="alert">
-                    {conversationState.message}
-                  </p>
-                )}
-                {conversationState.status === 'loading' && (
-                  <p className="status" role="status" aria-live="polite">
-                    Memproses percakapan…
-                  </p>
-                )}
-                <button
-                  type="submit"
-                  disabled={
-                    conversationState.status === 'loading' ||
-                    state.data.themes.length === 0
-                  }
+              <div className="chat-window">
+                <ol
+                  className="conversation-history"
+                  aria-live="polite"
+                  ref={chatHistoryRef}
                 >
-                  {conversationState.status === 'loading'
-                    ? 'Mengirim…'
-                    : 'Kirim pertanyaan'}
-                </button>
-              </form>
-
-              {conversationTurns.length > 0 && (
-                <ol className="conversation-history" aria-live="polite">
                   {conversationTurns.map((turn, index) => (
                     <li className={`turn ${turn.role}`} key={`${index}-${turn.role}`}>
                       <strong>
                         {turn.role === 'user' ? 'Anda' : 'Review Insights'}
                       </strong>
-                      {turn.theme && (
-                        <span className="turn-theme">Tema: {turn.theme}</span>
+                      {turn.topics && turn.topics.length > 0 && (
+                        <span className="turn-theme">
+                          {turn.source === 'facility_reports'
+                            ? 'Laporan fasilitas'
+                            : turn.source === 'mixed'
+                              ? 'Ulasan dan fasilitas'
+                              : 'Ulasan produk'}
+                          {' · '}
+                          {turn.topics.join(', ')}
+                        </span>
                       )}
                       <p>{turn.content}</p>
                     </li>
                   ))}
                 </ol>
+                {conversationState.status === 'loading' && (
+                  <p className="chat-status" role="status" aria-live="polite">
+                    Sedang mengetik…
+                  </p>
+                )}
+              </div>
+              {conversationState.status === 'error' && (
+                <p className="error chat-error" role="alert">
+                  {conversationState.message}
+                </p>
               )}
+              <form
+                className="chat-composer"
+                onSubmit={handleConversationSubmit}
+              >
+                <label className="visually-hidden" htmlFor="chat-question">
+                  Pesan
+                </label>
+                <textarea
+                  id="chat-question"
+                  value={conversationQuestion}
+                  onChange={(event) =>
+                    setConversationQuestion(event.target.value)
+                  }
+                  disabled={conversationState.status === 'loading'}
+                  rows={1}
+                />
+                <button
+                  type="submit"
+                  aria-label="Kirim pesan"
+                  disabled={conversationState.status === 'loading'}
+                >
+                  {conversationState.status === 'loading' ? '…' : 'Kirim'}
+                </button>
+              </form>
             </section>
           </>
         )}
