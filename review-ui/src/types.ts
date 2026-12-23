@@ -53,5 +53,51 @@ export type ConversationUiState =
 export type RequestState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'success'; data: InsightResponse }
+  | { status: 'success'; data: InsightResponse; resultId: string }
   | { status: 'error'; message: string }
+
+// Mode simulasi endpoint stream untuk menguji alur sukses, error event, dan putus tanpa done.
+export type StreamSimulationMode = 'ok' | 'error' | 'cutoff'
+
+// Kontrak tiap baris NDJSON dari POST /api/v1/review-insights/stream.
+export type StreamEvent =
+  | { type: 'start' }
+  | { type: 'delta'; text: string }
+  | { type: 'done' }
+  | { type: 'error'; message?: string }
+
+// State machine eksplisit untuk preview streaming di browser (slide 13 Bootcamp 23).
+export type PreviewStatus =
+  | 'idle'
+  | 'connecting'
+  | 'streaming'
+  | 'complete'
+  | 'error'
+  | 'canceled'
+
+// State preview menjaga potongan teks tetap tersimpan dengan penanda belum lengkap saat gagal/batal.
+export type PreviewState = {
+  status: PreviewStatus
+  text: string
+  incomplete: boolean
+  errorMessage?: string
+}
+
+// Catatan metrik per percobaan: hanya menyimpan ID, mode, status, dan angka waktu (tanpa teks ulasan).
+export type LatencyTrialRecord = {
+  id: string
+  mode: 'json' | 'stream'
+  status: 'success' | 'canceled' | 'error'
+  firstVisibleMs: number | null
+  completionMs: number | null
+}
+
+// Pilihan feedback UX pengguna terhadap hasil analisis terstruktur yang sudah selesai dan tervalidasi.
+export type FeedbackChoice = 'helpful' | 'not_helpful'
+
+// Penyimpanan lokal feedback hanya mencatat ID hasil, pilihan, dan alasan opsional tanpa teks mentah.
+export type FeedbackRecord = {
+  resultId: string
+  choice: FeedbackChoice
+  reason?: string
+}

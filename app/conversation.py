@@ -1,9 +1,14 @@
 import json
+import logging
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol, TypedDict
 from uuid import uuid4
+
+# Gunakan logger uvicorn.error agar log diagnosa langsung tampil di terminal server.
+logger = logging.getLogger("uvicorn.error")
 
 from app.clients.llm import LLMClientError, call_model_with_retry
 from app.schemas import InsightRequest, Theme
@@ -181,12 +186,30 @@ class OllamaConversationResponder:
         messages: list[dict[str, str]],
         request_prefix: str,
     ) -> dict[str, object]:
+        # Buat satu request_id agar seluruh retry dan log kegagalan mudah dilacak.
+        request_id = f"{request_prefix}-{uuid4().hex}"
+        has_api_key = bool(os.environ.get("OLLAMA_API_KEY"))
+        has_model = bool(os.environ.get("OLLAMA_MODEL"))
+
         try:
             outcome = call_model_with_retry(
                 messages,
-                request_id=f"{request_prefix}-{uuid4().hex}",
+                request_id=request_id,
             )
         except LLMClientError as exc:
+            # Catat penyebab detail 503/429 (status upstream, kesiapan env, dan attempt_logs) tanpa membocorkan API key.
+            logger.warning(
+                "Conversation LLM call failed | request_id=%s prefix=%s upstream_status=%s "
+                "transient=%s has_api_key=%s has_model=%s reason=%s attempt_logs=%s",
+                request_id,
+                request_prefix,
+                exc.status_code,
+                exc.transient,
+                has_api_key,
+                has_model,
+                str(exc),
+                exc.attempt_logs,
+            )
             if exc.status_code == 429:
                 raise RateLimitExceededError(
                     "Ollama Cloud rate limit exceeded."
@@ -196,11 +219,24 @@ class OllamaConversationResponder:
         try:
             result = json.loads(outcome.content)
         except json.JSONDecodeError as exc:
+            # Catat kegagalan parse JSON upstream untuk membedakan error 502 dari 503.
+            logger.warning(
+                "Conversation LLM returned invalid JSON | request_id=%s prefix=%s attempts=%s",
+                request_id,
+                request_prefix,
+                getattr(outcome, "attempts", None),
+            )
             raise InvalidCandidateOutputError(
                 "Conversation model response is not valid JSON."
             ) from exc
 
         if not isinstance(result, dict):
+            logger.warning(
+                "Conversation LLM response is not a JSON object | request_id=%s prefix=%s type=%s",
+                request_id,
+                request_prefix,
+                type(result).__name__,
+            )
             raise InvalidCandidateOutputError(
                 "Conversation model response must be a JSON object."
             )
@@ -272,17 +308,34 @@ class OllamaConversationResponder:
             or len(topic_ids) != len(set(topic_ids))
             or any(topic_id not in topics_by_id for topic_id in topic_ids)
         ):
+            # Log detail validasi klasifikasi yang ditolak agar mudah ditelusuri saat 502.
+            logger.warning(
+                "Invalid conversation classification | decision=%r topic_ids=%r allowed_topics=%s",
+                decision,
+                topic_ids,
+                list(topics_by_id.keys()),
+            )
             raise InvalidCandidateOutputError(
                 "Conversation classification has invalid decision or topic IDs."
             )
         if decision == "off_topic":
             return ConversationReply(text="pertanyaan tidak sesuai")
         if not topic_ids:
+            logger.warning(
+                "Conversation classification missing topic_ids | decision=%s",
+                decision,
+            )
             raise InvalidCandidateOutputError(
                 "Relevant conversation classification must include a topic."
             )
 
         selected_topics = [topics_by_id[topic_id] for topic_id in topic_ids]
+        # Log metadata topik terpilih (tanpa teks ulasan/pesan mentah).
+        logger.info(
+            "Conversation topic classified | decision=%s topic_ids=%s",
+            decision,
+            topic_ids,
+        )
         names = tuple(topic["name"] for topic in selected_topics)
         source_names = {topic["source"] for topic in selected_topics}
         source = (

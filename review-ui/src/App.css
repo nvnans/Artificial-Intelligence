@@ -304,6 +304,188 @@ button:disabled {
   border-color: #64748b;
 }
 
+/* Tata letak tombol aksi analisis, lihat preview, dan batalkan. */
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.danger-button {
+  border-color: #b91c1c;
+  background: #7f1d1d;
+  color: #fecaca;
+}
+
+.danger-button:hover:not(:disabled) {
+  background: #991b1b;
+  border-color: #ef4444;
+}
+
+/* Panel preview simulasi dibuat terpisah visual dari hasil terstruktur dan menjaga ruang stabil. */
+.preview-panel,
+.metrics-panel {
+  margin-top: 24px;
+  border: 1px solid #293449;
+  border-radius: 14px;
+  padding: 18px;
+  background: #0b1220;
+}
+
+.preview-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.preview-header h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.preview-badges {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.status-badge {
+  border: 1px solid #334155;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  text-transform: lowercase;
+}
+
+.status-connecting,
+.status-streaming {
+  border-color: #4f46e5;
+  background: #1e1b4b;
+  color: #c7d2fe;
+}
+
+.status-complete {
+  border-color: #15803d;
+  background: #052e16;
+  color: #bbf7d0;
+}
+
+.status-error,
+.status-canceled,
+.badge-incomplete {
+  border-color: #b91c1c;
+  background: #2a1118;
+  color: #fecaca;
+}
+
+.preview-note,
+.cancel-note {
+  margin: 0 0 10px;
+  color: #94a3b8;
+  font-size: 0.88rem;
+}
+
+/* Area teks preview memakai min-height agar tata letak tidak melompat saat delta tiba. */
+.preview-text {
+  min-height: 112px;
+  margin: 0 0 10px;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  padding: 12px;
+  background: #070b14;
+  color: #e2e8f0;
+  font-family: inherit;
+  white-space: pre-wrap;
+  line-height: 1.55;
+}
+
+.result-id-tag {
+  color: #94a3b8;
+  font-size: 0.85rem;
+}
+
+/* Kontrol feedback UX pengguna pada hasil tervalidasi. */
+.feedback-box {
+  margin-top: 18px;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  padding: 14px;
+  background: #0b1220;
+}
+
+.feedback-question {
+  margin-bottom: 10px;
+  font-weight: 700;
+}
+
+.feedback-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.feedback-btn.active {
+  border-color: #22c55e;
+  background: #14532d;
+  color: #dcfce7;
+}
+
+.feedback-followup {
+  margin-top: 12px;
+  display: grid;
+  gap: 10px;
+}
+
+.feedback-saved {
+  margin: 0;
+  color: #cbd5e1;
+  font-size: 0.9rem;
+}
+
+/* Ringkasan dan tabel metrik performance.now(). */
+.metrics-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.metric-card {
+  display: grid;
+  gap: 4px;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #111b2d;
+  font-size: 0.9rem;
+}
+
+.metric-label {
+  color: #94a3b8;
+  font-size: 0.82rem;
+}
+
+.metrics-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+
+.metrics-table th,
+.metrics-table td {
+  border-bottom: 1px solid #1e293b;
+  padding: 7px 8px;
+  text-align: left;
+}
+
+.metrics-table th {
+  color: #94a3b8;
+}
+
 @media (max-width: 600px) {
   .page-shell {
     padding: 20px 12px;

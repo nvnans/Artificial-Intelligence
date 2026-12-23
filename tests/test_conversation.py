@@ -498,3 +498,30 @@ def test_conversation_provider_error_is_mapped_to_service_unavailable(
     )
 
     assert response.status_code == 503
+
+
+def test_conversation_503_emits_sanitized_trace_logs(
+    client_and_responder,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Kegagalan 503 pada conversation mencatat fase, kesiapan env, dan upstream_status tanpa bocor secret."""
+    client, _ = client_and_responder
+    # Simulasikan kondisi API key belum terpasang di terminal saat OllamaConversationResponder dipanggil.
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    app.state.conversation_responder = OllamaConversationResponder()
+
+    with caplog.at_level("INFO", logger="uvicorn.error"):
+        response = client.post(
+            "/api/v1/review-insights/conversation",
+            json=first_turn(),
+        )
+
+    assert response.status_code == 503
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "Conversation LLM call failed" in messages
+    assert "has_api_key=False" in messages
+    assert "has_model=False" in messages
+    assert "HTTP 503 mapped" in messages
+    assert "phase=conversation_responder:OllamaConversationResponder" in messages
