@@ -150,5 +150,7 @@ def test_simulated_fixture_provider_passes_evidence_guard() -> None:
     assert body["product_id"] == "P-01"
     assert body["summary_status"] == "completed"
     assert len(body["themes"]) == 2
-    assert body["themes"][0]["supporting_review_ids"] == ["R01"]
-    assert body["themes"][1]["supporting_review_ids"] == ["R02", "R03"]
+    assert body["themes"][0]["name"] == "Pengiriman"
+    assert body["themes"][0]["supporting_review_ids"] == ["R01", "R03"]
+    assert body["themes"][1]["name"] == "Kemasan"
+    assert body["themes"][1]["supporting_review_ids"] == ["R02"]

@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -84,3 +86,20 @@ class ConversationResponse(BaseModel):
     reply: str = Field(..., min_length=1)
     topics: list[str] = Field(default_factory=list)
     source: str | None = None
+
+
+class ConversationStreamRequest(BaseModel):
+    """Kontrak follow-up chat streaming pada POST /api/v1/review-insights/conversation/stream."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    session_id: UUID = Field(..., description="UUID sesi percakapan aktif")
+    turn_id: UUID = Field(
+        ...,
+        description="UUID pertanyaan dari klien; dipakai ulang saat Retry",
+    )
+    message: str = Field(
+        ...,
+        min_length=1,
+        description="Pertanyaan lanjutan yang wajib non-kosong setelah trim",
+    )

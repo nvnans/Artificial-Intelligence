@@ -486,6 +486,83 @@ button:disabled {
   color: #94a3b8;
 }
 
+/* Kontrol simulasi, sitasi klik-buka, dan pemulihan Stop/Retry pada chat streaming. */
+.chat-sim-controls {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.citation-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.citation-label {
+  color: #94a3b8;
+  font-size: 0.84rem;
+}
+
+.citation-button {
+  border: 1px solid #475569;
+  border-radius: 999px;
+  background: #1e293b;
+  color: #dbeafe;
+  padding: 4px 10px;
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.citation-button.active {
+  border-color: #818cf8;
+  background: #312e81;
+  color: #eef2ff;
+}
+
+.citation-drawer {
+  margin-top: 6px;
+  border: 1px solid #334155;
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: #0b1220;
+  color: #dbeafe;
+  font-size: 0.9rem;
+}
+
+.pending-turn {
+  border-style: dashed;
+  border-color: #6366f1;
+}
+
+.pending-turn-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pending-question {
+  color: #a5b4fc;
+  font-size: 0.86rem;
+}
+
+.pending-recovery,
+.chat-error-box {
+  display: grid;
+  gap: 8px;
+}
+
+.chat-stream-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 @media (max-width: 600px) {
   .page-shell {
     padding: 20px 12px;

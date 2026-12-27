@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { postConversation } from './api/conversation'
 import { postInsights } from './api/insights'
-import { streamInsightsPreview } from './api/stream'
+import { streamConversationTurn, streamInsightsPreview } from './api/stream'
 import type {
   ConversationRequest,
+  ConversationStreamSimulationMode,
   ConversationTurn,
   ConversationUiState,
   FeedbackChoice,
   FeedbackRecord,
   InsightRequest,
   LatencyTrialRecord,
+  PendingConversationTurnState,
   PreviewState,
   RequestState,
+  ReviewInput,
   StreamSimulationMode,
 } from './types'
 import './App.css'
@@ -34,13 +37,33 @@ function formatMs(value: number | null): string {
   return value === null ? '-' : `${value.toFixed(1)} ms`
 }
 
+// Buat UUID v4 klien untuk setiap pertanyaan baru agar Retry memakai turn_id yang sama.
+function createTurnUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
+    const rand = Math.floor(Math.random() * 16)
+    const value = char === 'x' ? rand : (rand & 0x3) | 0x8
+    return value.toString(16)
+  })
+}
+
+const INITIAL_PENDING_TURN: PendingConversationTurnState = {
+  status: 'idle',
+  turnId: null,
+  message: '',
+  partialText: '',
+  incomplete: false,
+}
+
 function App() {
   // Draft lokal tetap tersimpan saat request gagal agar pengguna bisa mencoba lagi.
   const [productId, setProductId] = useState('P-01')
   const [drafts, setDrafts] = useState([
-    'Sejak pagi ini lampu di Ruang Rapat Melati tidak menyala. Sakelar sudah dicoba beberapa kali, tetapi lampu tetap mati, sementara lampu di lorong luar masih menyala. Ruangan menjadi cukup gelap untuk dipakai rapat. Belum ada yang membongkar sakelar atau panel listrik; mohon petugas memeriksa sumber gangguannya sebelum jadwal rapat berikutnya.',
-    'Di Ruang Rapat Melati terlihat rembesan air di bagian plafon dekat meja rapat. Awalnya hanya tampak noda lembap, tetapi semakin siang terlihat tetesan kecil. Saya tidak tahu apakah sumbernya dari pipa atau bagian atap, jadi belum berani menyimpulkan penyebabnya. Mohon dicek agar area dan peralatan di bawahnya tidak terkena air.',
-    'Plafon di Ruang Rapat Melati tampak bocor dan airnya sudah menetes ke meja. Saya memindahkan dokumen yang ada di sana supaya tidak basah, tetapi permukaan meja masih lembap dan tetesan terus muncul saat saya meninggalkan ruangan. Saya belum tahu sumber kebocorannya. Mohon petugas memeriksa plafon dan mengamankan area sebelum ruangan dipakai lagi.',
+    'Pengiriman cepat, kurir ramah dan paket tiba sebelum estimasi.',
+    'Kemasan rapi dan aman dengan bubble wrap tebal tanpa penyok.',
+    'Proses pengiriman sempat terlambat satu hari dari jadwal, namun barang aman.',
   ])
   const [state, setState] = useState<RequestState>({ status: 'idle' })
   const [validationMessage, setValidationMessage] = useState('')
@@ -61,12 +84,26 @@ function App() {
     Record<string, FeedbackRecord>
   >({})
   const [sessionId, setSessionId] = useState<string | null>(null)
+  // Snapshot ulasan saat sesi dimulai agar perubahan draf form tidak mencemari sitasi sesi aktif.
+  const [sessionReviews, setSessionReviews] = useState<ReviewInput[]>([])
+  const [draftsChangedDuringSession, setDraftsChangedDuringSession] =
+    useState(false)
   const [conversationQuestion, setConversationQuestion] = useState('')
   const [conversationTurns, setConversationTurns] = useState<ConversationTurn[]>([])
   const [conversationState, setConversationState] =
     useState<ConversationUiState>({ status: 'idle' })
+  // State giliran streaming sementara (delta, Stop, dan Retry aman sebelum masuk riwayat final).
+  const [pendingTurn, setPendingTurn] =
+    useState<PendingConversationTurnState>(INITIAL_PENDING_TURN)
+  const [chatSimMode, setChatSimMode] =
+    useState<ConversationStreamSimulationMode>('ok')
+  // Melacak sitasi yang dibuka per giliran percakapan (key: turn index -> review_id).
+  const [openedCitations, setOpenedCitations] = useState<
+    Record<string, string | null>
+  >({})
   const chatHistoryRef = useRef<HTMLOListElement>(null)
   const previewAbortRef = useRef<AbortController | null>(null)
+  const conversationAbortRef = useRef<AbortController | null>(null)
   const trialCounterRef = useRef(0)
   const resultCounterRef = useRef(0)
 
@@ -75,7 +112,7 @@ function App() {
     if (history) {
       history.scrollTop = history.scrollHeight
     }
-  }, [conversationTurns, conversationState.status])
+  }, [conversationTurns, conversationState.status, pendingTurn.partialText, pendingTurn.status])
 
   const updateDraft = (index: number, value: string) => {
     // Ubah hanya field yang diedit tanpa mengganti isi kolom lain.
@@ -88,10 +125,11 @@ function App() {
   }
 
   const resetForReviewChange = () => {
-    // Perubahan sumber ulasan membatalkan sesi agar context lama tidak tercampur.
-    setSessionId(null)
-    setConversationTurns([])
-    setConversationState({ status: 'idle' })
+    // Pertahankan batas antara ulasan sesi aktif dan perubahan draf form; sesi aktif tidak tertimpa.
+    if (sessionId !== null) {
+      setDraftsChangedDuringSession(true)
+      return
+    }
     setState({ status: 'idle' })
     setPreview({ status: 'idle', text: '', incomplete: false })
     setPreviewAnnouncement('')
@@ -120,11 +158,14 @@ function App() {
   })
 
   // Flag terpusat untuk mencegah submit ganda selama analisis JSON, stream, atau chat aktif.
+  const isChatStreaming =
+    pendingTurn.status === 'connecting' || pendingTurn.status === 'streaming'
   const isBusy =
     state.status === 'loading' ||
     preview.status === 'connecting' ||
     preview.status === 'streaming' ||
-    conversationState.status === 'loading'
+    conversationState.status === 'loading' ||
+    isChatStreaming
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -145,8 +186,12 @@ function App() {
       const resultId = `res-${resultCounterRef.current}`
       setState({ status: 'success', data, resultId })
       setSessionId(null)
+      setSessionReviews([])
+      setDraftsChangedDuringSession(false)
       setConversationTurns([])
       setConversationState({ status: 'idle' })
+      setPendingTurn(INITIAL_PENDING_TURN)
+      setOpenedCitations({})
 
       // Pada mode JSON penuh, teks pertama tampil setelah seluruh respons selesai dirender.
       requestAnimationFrame(() => {
@@ -329,18 +374,156 @@ function App() {
   }
 
   const startNewConversation = () => {
-    // Keep the validated one-shot analysis, but begin a fresh server-side session.
+    // Batalkan stream yang masih aktif (bila ada) lalu mulai sesi percakapan baru yang bersih.
+    conversationAbortRef.current?.abort()
+    conversationAbortRef.current = null
     setSessionId(null)
+    setSessionReviews([])
+    setDraftsChangedDuringSession(false)
     setConversationTurns([])
     setConversationQuestion('')
     setConversationState({ status: 'idle' })
+    setPendingTurn(INITIAL_PENDING_TURN)
+    setOpenedCitations({})
+  }
+
+  // Buka/tutup panel teks ulasan asli dari snapshot sessionReviews berdasarkan review_id sitasi.
+  const handleToggleCitation = (turnKey: string, reviewId: string) => {
+    setOpenedCitations((current) => ({
+      ...current,
+      [turnKey]: current[turnKey] === reviewId ? null : reviewId,
+    }))
+  }
+
+  // Jalankan streaming follow-up NDJSON (dipakai baik saat submit baru maupun saat Retry).
+  const runFollowupStream = async (
+    activeSessionId: string,
+    turnId: string,
+    userMessage: string,
+    simulateMode: ConversationStreamSimulationMode,
+  ) => {
+    const controller = new AbortController()
+    conversationAbortRef.current = controller
+    setConversationState({ status: 'idle' })
+    // Ganti preview percobaan lama dan tampilkan status connecting untuk turn ini.
+    setPendingTurn({
+      status: 'connecting',
+      turnId,
+      message: userMessage,
+      partialText: '',
+      incomplete: false,
+      sessionNotFound: false,
+    })
+
+    await streamConversationTurn(
+      {
+        session_id: activeSessionId,
+        turn_id: turnId,
+        message: userMessage,
+      },
+      {
+        signal: controller.signal,
+        simulate: simulateMode,
+        delayS: 0.2,
+        onDelta: (chunkText) => {
+          // Tampilkan delta hanya di area jawaban sementara sampai event done diterima.
+          setPendingTurn((current) => ({
+            ...current,
+            status: 'streaming',
+            partialText: current.partialText + chunkText,
+            incomplete: true,
+          }))
+        },
+        onDone: (doneTurnId, supportingReviewIds) => {
+          conversationAbortRef.current = null
+          // Pindahkan jawaban final dan sitasi ke riwayat resmi hanya setelah event done.
+          setPendingTurn((current) => {
+            const finalReply = current.partialText.trim()
+            setConversationTurns((history) => [
+              ...history,
+              { role: 'user', content: userMessage, turnId: doneTurnId },
+              {
+                role: 'assistant',
+                content: finalReply,
+                turnId: doneTurnId,
+                supportingReviewIds,
+              },
+            ])
+            return INITIAL_PENDING_TURN
+          })
+          setConversationQuestion('')
+        },
+        onError: (message) => {
+          conversationAbortRef.current = null
+          // Pertahankan potongan teks di layar dan tandai belum lengkap agar bisa di-Retry.
+          setPendingTurn((current) => ({
+            ...current,
+            status: 'error',
+            incomplete: true,
+            errorMessage: message,
+          }))
+        },
+        onCancel: () => {
+          conversationAbortRef.current = null
+          setPendingTurn((current) => ({
+            ...current,
+            status: 'canceled',
+            incomplete: true,
+            errorMessage: 'Stream dihentikan pengguna.',
+          }))
+        },
+        onSessionNotFound: (message) => {
+          conversationAbortRef.current = null
+          setPendingTurn((current) => ({
+            ...current,
+            status: 'error',
+            incomplete: true,
+            sessionNotFound: true,
+            errorMessage: message,
+          }))
+        },
+        onConflict: (message) => {
+          conversationAbortRef.current = null
+          setPendingTurn((current) => ({
+            ...current,
+            status: 'error',
+            incomplete: true,
+            errorMessage: message,
+          }))
+        },
+      },
+    )
+  }
+
+  // Hentikan stream follow-up aktif via AbortController dan tandai teks sementara belum lengkap.
+  const handleStopChatStream = () => {
+    conversationAbortRef.current?.abort()
+  }
+
+  // Ulangi pertanyaan yang gagal/terputus dengan session_id, turn_id, dan message yang sama persis.
+  const handleRetryChatTurn = async () => {
+    if (
+      !sessionId ||
+      !pendingTurn.turnId ||
+      !pendingTurn.message ||
+      isChatStreaming
+    ) {
+      return
+    }
+    setChatSimMode('ok')
+    await runFollowupStream(
+      sessionId,
+      pendingTurn.turnId,
+      pendingTurn.message,
+      'ok',
+    )
   }
 
   const handleConversationSubmit = async (
     event: FormEvent<HTMLFormElement>,
   ) => {
     event.preventDefault()
-    if (state.status !== 'success') {
+    if (state.status !== 'success' || isChatStreaming || conversationState.status === 'loading') {
       return
     }
     if (!conversationQuestion.trim()) {
@@ -351,39 +534,52 @@ function App() {
       return
     }
     const userMessage = conversationQuestion.trim()
-    const request: ConversationRequest = {
-      session_id: sessionId,
-      message: userMessage,
-    }
-    if (sessionId === null) {
-      request.context = buildInsightRequest()
-    }
 
-    setConversationState({ status: 'loading' })
-    try {
-      const data = await postConversation(request)
-      setSessionId(data.session_id)
-      setConversationTurns((current) => [
-        ...current,
-        {
-          role: 'user',
-          content: userMessage,
-          topics: data.topics,
-          source: data.source ?? undefined,
-        },
-        { role: 'assistant', content: data.reply },
-      ])
-      setConversationQuestion('')
-      setConversationState({ status: 'idle' })
-    } catch (error) {
-      setConversationState({
-        status: 'error',
-        message:
+    // Giliran pertama membuat sesi di /conversation dan mengunci snapshot sessionReviews.
+    if (sessionId === null) {
+      const contextSnapshot = buildInsightRequest()
+      const request: ConversationRequest = {
+        session_id: null,
+        message: userMessage,
+        context: contextSnapshot,
+      }
+
+      setConversationState({ status: 'loading' })
+      try {
+        const data = await postConversation(request)
+        setSessionId(data.session_id)
+        setSessionReviews(contextSnapshot.reviews)
+        setDraftsChangedDuringSession(false)
+        setConversationTurns((current) => [
+          ...current,
+          {
+            role: 'user',
+            content: userMessage,
+            topics: data.topics,
+            source: data.source ?? undefined,
+          },
+          { role: 'assistant', content: data.reply },
+        ])
+        setConversationQuestion('')
+        setConversationState({ status: 'idle' })
+      } catch (error) {
+        const errMsg =
           error instanceof Error
             ? error.message
-            : 'Percakapan gagal. Silakan coba lagi.',
-      })
+            : 'Percakapan gagal. Silakan coba lagi.'
+        setConversationState({
+          status: 'error',
+          message: errMsg,
+          sessionNotFound: errMsg.includes('Sesi tidak tersedia'),
+        })
+      }
+      return
     }
+
+    // Pertanyaan lanjutan memakai endpoint streaming NDJSON dengan turn_id baru.
+    const turnId = createTurnUuid()
+    setConversationQuestion('')
+    await runFollowupStream(sessionId, turnId, userMessage, chatSimMode)
   }
 
   // Hitung ringkasan agregat UX: median first-visible, median completion, dan tingkat pembatalan.
@@ -678,42 +874,208 @@ function App() {
                   Percakapan baru
                 </button>
               </div>
+              {sessionId !== null && (
+                <div className="chat-sim-controls">
+                  <p className="preview-note">
+                    Sesi aktif: <code>{sessionId}</code>
+                    {draftsChangedDuringSession
+                      ? ' — Draf form berubah; sitasi sesi aktif tetap merujuk ulasan saat sesi dimulai.'
+                      : ''}
+                  </p>
+                  <label className="sim-mode-label">
+                    Mode simulasi follow-up stream
+                    <select
+                      value={chatSimMode}
+                      onChange={(event) =>
+                        setChatSimMode(
+                          event.target.value as ConversationStreamSimulationMode,
+                        )
+                      }
+                      disabled={isChatStreaming}
+                    >
+                      <option value="ok">Normal (stream + simpan + done)</option>
+                      <option value="fail_before_save">
+                        Simulasi putus sebelum jawaban tersimpan
+                      </option>
+                      <option value="drop_after_save">
+                        Simulasi putus sesudah simpan (hilang done)
+                      </option>
+                      <option value="foreign_citation">
+                        Simulasi sitasi asing (R99)
+                      </option>
+                    </select>
+                  </label>
+                </div>
+              )}
               <div className="chat-window">
                 <ol
                   className="conversation-history"
                   aria-live="polite"
                   ref={chatHistoryRef}
                 >
-                  {conversationTurns.map((turn, index) => (
-                    <li className={`turn ${turn.role}`} key={`${index}-${turn.role}`}>
-                      <strong>
-                        {turn.role === 'user' ? 'Anda' : 'Review Insights'}
-                      </strong>
-                      {turn.topics && turn.topics.length > 0 && (
-                        <span className="turn-theme">
-                          {turn.source === 'facility_reports'
-                            ? 'Laporan fasilitas'
-                            : turn.source === 'mixed'
-                              ? 'Ulasan dan fasilitas'
-                              : 'Ulasan produk'}
-                          {' · '}
-                          {turn.topics.join(', ')}
-                        </span>
+                  {conversationTurns.map((turn, index) => {
+                    const turnKey = `${index}-${turn.turnId ?? turn.role}`
+                    const activeCitationId = openedCitations[turnKey] ?? null
+                    // Cocokkan sitasi hanya dengan snapshot sessionReviews (bukan drafts form).
+                    const activeCitationReview = activeCitationId
+                      ? sessionReviews.find(
+                          (item) => item.review_id === activeCitationId,
+                        )
+                      : undefined
+
+                    return (
+                      <li className={`turn ${turn.role}`} key={turnKey}>
+                        <strong>
+                          {turn.role === 'user' ? 'Anda' : 'Review Insights'}
+                        </strong>
+                        {turn.topics && turn.topics.length > 0 && (
+                          <span className="turn-theme">
+                            {turn.source === 'facility_reports'
+                              ? 'Laporan fasilitas'
+                              : turn.source === 'mixed'
+                                ? 'Ulasan dan fasilitas'
+                                : 'Ulasan produk'}
+                            {' · '}
+                            {turn.topics.join(', ')}
+                          </span>
+                        )}
+                        <p>{turn.content}</p>
+
+                        {/* Render tombol sitasi setelah jawaban final diterima lewat event done. */}
+                        {turn.role === 'assistant' &&
+                          turn.supportingReviewIds &&
+                          turn.supportingReviewIds.length > 0 && (
+                            <div
+                              className="citation-list"
+                              aria-label="Sitasi ulasan sesi"
+                            >
+                              <span className="citation-label">Sitasi:</span>
+                              {turn.supportingReviewIds.map((reviewId) => (
+                                <button
+                                  type="button"
+                                  key={reviewId}
+                                  className={
+                                    activeCitationId === reviewId
+                                      ? 'citation-button active'
+                                      : 'citation-button'
+                                  }
+                                  onClick={() =>
+                                    handleToggleCitation(turnKey, reviewId)
+                                  }
+                                >
+                                  {reviewId}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                        {/* Tampilkan isi ulasan asli dari sesi atau 'Evidence unavailable' bila tak ada. */}
+                        {activeCitationId && (
+                          <div
+                            className="citation-drawer"
+                            role="region"
+                            aria-label={`Detail sitasi ${activeCitationId}`}
+                          >
+                            <strong>{activeCitationId}</strong>:{' '}
+                            {activeCitationReview
+                              ? activeCitationReview.text
+                              : 'Evidence unavailable'}
+                          </div>
+                        )}
+                      </li>
+                    )
+                  })}
+
+                  {/* Tampilan jawaban sementara selama streaming, Stop, atau sebelum Retry. */}
+                  {pendingTurn.status !== 'idle' && (
+                    <li
+                      className="turn assistant pending-turn"
+                      aria-label="Jawaban sementara"
+                    >
+                      <div className="pending-turn-header">
+                        <strong>Review Insights (sementara)</strong>
+                        {pendingTurn.incomplete && (
+                          <span className="status-badge badge-incomplete">
+                            belum lengkap
+                          </span>
+                        )}
+                      </div>
+                      <p className="pending-question">
+                        Pertanyaan: {pendingTurn.message}
+                      </p>
+                      <p>
+                        {pendingTurn.partialText ||
+                          (pendingTurn.status === 'connecting'
+                            ? 'Menghubungkan stream percakapan…'
+                            : '')}
+                      </p>
+                      {(pendingTurn.status === 'error' ||
+                        pendingTurn.status === 'canceled') && (
+                        <div className="pending-recovery">
+                          {pendingTurn.errorMessage && (
+                            <p className="error chat-error" role="alert">
+                              {pendingTurn.errorMessage}
+                            </p>
+                          )}
+                          <div className="form-actions">
+                            {!pendingTurn.sessionNotFound && (
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={handleRetryChatTurn}
+                              >
+                                Retry
+                              </button>
+                            )}
+                            {pendingTurn.sessionNotFound && (
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={startNewConversation}
+                              >
+                                Percakapan baru
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       )}
-                      <p>{turn.content}</p>
                     </li>
-                  ))}
+                  )}
                 </ol>
-                {conversationState.status === 'loading' && (
-                  <p className="chat-status" role="status" aria-live="polite">
-                    Sedang mengetik…
-                  </p>
+                {(conversationState.status === 'loading' || isChatStreaming) && (
+                  <div className="chat-stream-bar">
+                    <p className="chat-status" role="status" aria-live="polite">
+                      {isChatStreaming
+                        ? 'Menerima jawaban streaming…'
+                        : 'Memulai sesi percakapan…'}
+                    </p>
+                    {isChatStreaming && (
+                      <button
+                        type="button"
+                        className="danger-button"
+                        onClick={handleStopChatStream}
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
               {conversationState.status === 'error' && (
-                <p className="error chat-error" role="alert">
-                  {conversationState.message}
-                </p>
+                <div className="chat-error-box">
+                  <p className="error chat-error" role="alert">
+                    {conversationState.message}
+                  </p>
+                  {conversationState.sessionNotFound && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={startNewConversation}
+                    >
+                      Percakapan baru
+                    </button>
+                  )}
+                </div>
               )}
               <form
                 className="chat-composer"
@@ -728,15 +1090,21 @@ function App() {
                   onChange={(event) =>
                     setConversationQuestion(event.target.value)
                   }
-                  disabled={conversationState.status === 'loading'}
+                  disabled={
+                    conversationState.status === 'loading' || isChatStreaming
+                  }
                   rows={1}
                 />
                 <button
                   type="submit"
                   aria-label="Kirim pesan"
-                  disabled={conversationState.status === 'loading'}
+                  disabled={
+                    conversationState.status === 'loading' || isChatStreaming
+                  }
                 >
-                  {conversationState.status === 'loading' ? '…' : 'Kirim'}
+                  {conversationState.status === 'loading' || isChatStreaming
+                    ? '…'
+                    : 'Kirim'}
                 </button>
               </form>
             </section>

@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { consumeNdjsonReader, streamInsightsPreview } from '../src/api/stream.ts'
+import {
+  consumeNdjsonReader,
+  streamConversationTurn,
+  streamInsightsPreview,
+} from '../src/api/stream.ts'
 
 // Helper membuat ReadableStreamDefaultReader dari potongan byte UTF-8 terkontrol.
 function readerFromChunks(chunks) {
@@ -148,7 +152,7 @@ test('event error dan pembatalan AbortController ditangani sesuai state machine'
       { product_id: 'P-01', reviews: [{ review_id: 'R01', text: 'Bagus' }] },
       {
         signal: abortController.signal,
-        onDelta: () => {},
+        onDelta: () => { },
         onDone: () => assert.fail('Tidak boleh selesai sukses'),
         onError: () => assert.fail('Abort tidak boleh dianggap network error'),
         onCancel: () => {
@@ -159,6 +163,100 @@ test('event error dan pembatalan AbortController ditangani sesuai state machine'
     abortController.abort()
     await promise
     assert.equal(canceled, true)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('streamConversationTurn: sukses dengan sitasi, 409 conflict, 404 session missing, dan Stop AbortController', async () => {
+  const originalFetch = globalThis.fetch
+  const turnId = 'bbec1222-6639-4fd4-a51b-eafd800d190a'
+  const reqPayload = {
+    session_id: '11111111-1111-4111-8111-111111111111',
+    turn_id: turnId,
+    message: 'Jelaskan tema Pengiriman',
+  }
+
+  try {
+    // 1. Alur sukses: start -> 2 delta -> done dengan supporting_review_ids
+    globalThis.fetch = async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder()
+            controller.enqueue(
+              enc.encode(`{"type":"start","turn_id":"${turnId}"}\n`),
+            )
+            controller.enqueue(
+              enc.encode('{"type":"delta","text":"Dua ulasan membahas "}\n'),
+            )
+            controller.enqueue(
+              enc.encode('{"type":"delta","text":"kecepatan pengiriman."}\n'),
+            )
+            controller.enqueue(
+              enc.encode(
+                `{"type":"done","turn_id":"${turnId}","supporting_review_ids":["R01","R03"]}\n`,
+              ),
+            )
+            controller.close()
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } },
+      )
+
+    let text = ''
+    let doneIds = []
+    await streamConversationTurn(reqPayload, {
+      signal: new AbortController().signal,
+      onDelta: (chunk) => {
+        text += chunk
+      },
+      onDone: (_id, ids) => {
+        doneIds = ids
+      },
+      onError: () => assert.fail('Tidak boleh error'),
+      onCancel: () => assert.fail('Tidak boleh cancel'),
+      onSessionNotFound: () => assert.fail('Tidak boleh 404'),
+      onConflict: () => assert.fail('Tidak boleh 409'),
+    })
+    assert.equal(text, 'Dua ulasan membahas kecepatan pengiriman.')
+    assert.deepEqual(doneIds, ['R01', 'R03'])
+
+    // 2. HTTP 409 conflict
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ detail: 'Harap tunggu giliran aktif selesai.' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      )
+    let conflictMsg = ''
+    await streamConversationTurn(reqPayload, {
+      signal: new AbortController().signal,
+      onDelta: () => { },
+      onDone: () => assert.fail('Tidak boleh done'),
+      onError: () => assert.fail('409 harus masuk onConflict'),
+      onCancel: () => assert.fail('Tidak boleh cancel'),
+      onSessionNotFound: () => assert.fail('Tidak boleh 404'),
+      onConflict: (msg) => {
+        conflictMsg = msg
+      },
+    })
+    assert.equal(conflictMsg, 'Harap tunggu giliran aktif selesai.')
+
+    // 3. HTTP 404 session not found
+    globalThis.fetch = async () => new Response('{}', { status: 404 })
+    let notFoundTriggered = false
+    await streamConversationTurn(reqPayload, {
+      signal: new AbortController().signal,
+      onDelta: () => { },
+      onDone: () => assert.fail('Tidak boleh done'),
+      onError: () => assert.fail('404 harus masuk onSessionNotFound'),
+      onCancel: () => assert.fail('Tidak boleh cancel'),
+      onSessionNotFound: () => {
+        notFoundTriggered = true
+      },
+      onConflict: () => assert.fail('Tidak boleh 409'),
+    })
+    assert.equal(notFoundTriggered, true)
   } finally {
     globalThis.fetch = originalFetch
   }

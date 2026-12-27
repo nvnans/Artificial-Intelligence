@@ -42,12 +42,40 @@ export type ConversationTurn = {
   content: string
   topics?: string[]
   source?: 'product_reviews' | 'facility_reports' | 'mixed'
+  // Metadata turn_id dan sitasi final yang baru ditambahkan setelah event done diterima.
+  turnId?: string
+  supportingReviewIds?: string[]
 }
 
 export type ConversationUiState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'error'; message: string }
+  | { status: 'error'; message: string; sessionNotFound?: boolean }
+
+// Mode simulasi uji untuk follow-up chat streaming Hands-on 18.
+export type ConversationStreamSimulationMode =
+  | 'ok'
+  | 'fail_before_save'
+  | 'drop_after_save'
+  | 'foreign_citation'
+
+// Kontrak baris NDJSON dari POST /api/v1/review-insights/conversation/stream.
+export type ConversationStreamEvent =
+  | { type: 'start'; turn_id: string }
+  | { type: 'delta'; text: string }
+  | { type: 'done'; turn_id: string; supporting_review_ids: string[] }
+  | { type: 'error'; message?: string }
+
+// State giliran chat sementara selama streaming, Stop, atau sebelum Retry berhasil.
+export type PendingConversationTurnState = {
+  status: 'idle' | 'connecting' | 'streaming' | 'error' | 'canceled'
+  turnId: string | null
+  message: string
+  partialText: string
+  incomplete: boolean
+  errorMessage?: string
+  sessionNotFound?: boolean
+}
 
 // Satu status terpilih mencegah state loading, success, dan error bertabrakan.
 export type RequestState =

@@ -17,11 +17,15 @@ from app.conversation import (
     ConversationResponder,
     ConversationSession,
     OllamaConversationResponder,
+    SimulatedConversationResponder,
+    StoredTurnRecord,
     prepare_conversation_context,
+    validate_conversation_citations,
 )
 from app.schemas import (
     ConversationRequest,
     ConversationResponse,
+    ConversationStreamRequest,
     InsightRequest,
     InsightResponse,
 )
@@ -103,25 +107,43 @@ class SimulatedFixtureProvider:
         if self.delay_s > 0:
             time.sleep(self.delay_s)
 
-        # Kelompokkan ID ulasan dari payload agar lolos evidence guard ReviewInsightsService
-        all_ids = [review.review_id for review in payload.reviews]
-        first_batch = all_ids[:1]
-        remaining_batch = all_ids[1:] if len(all_ids) > 1 else all_ids[:1]
-
-        themes = [
-            {
-                "name": "Temuan Utama (Simulasi)",
-                "supporting_review_ids": first_batch,
-            }
+        # Kelompokkan ID ulasan dari payload agar lolos evidence guard ReviewInsightsService.
+        shipping_ids = [
+            review.review_id
+            for review in payload.reviews
+            if any(k in review.text.casefold() for k in ("pengiriman", "kirim", "paket", "kurir"))
         ]
-        # Tambahkan tema kedua jika terdapat lebih dari satu ulasan pada input
-        if len(all_ids) > 1:
+        packaging_ids = [
+            review.review_id
+            for review in payload.reviews
+            if any(k in review.text.casefold() for k in ("kemasan", "kemas", "packing", "bubble"))
+            and review.review_id not in shipping_ids
+        ]
+
+        themes: list[dict[str, object]] = []
+        if shipping_ids:
+            themes.append({"name": "Pengiriman", "supporting_review_ids": shipping_ids})
+        if packaging_ids:
+            themes.append({"name": "Kemasan", "supporting_review_ids": packaging_ids})
+
+        if not themes:
+            all_ids = [review.review_id for review in payload.reviews]
+            first_batch = all_ids[:1]
+            remaining_batch = all_ids[1:] if len(all_ids) > 1 else all_ids[:1]
             themes.append(
                 {
-                    "name": "Temuan Pendukung (Simulasi)",
-                    "supporting_review_ids": remaining_batch,
+                    "name": "Temuan Utama (Simulasi)",
+                    "supporting_review_ids": first_batch,
                 }
             )
+            # Tambahkan tema kedua jika terdapat lebih dari satu ulasan pada input
+            if len(all_ids) > 1:
+                themes.append(
+                    {
+                        "name": "Temuan Pendukung (Simulasi)",
+                        "supporting_review_ids": remaining_batch,
+                    }
+                )
         return json.dumps({"themes": themes}, ensure_ascii=False)
 
 
@@ -192,6 +214,24 @@ def _create_default_insights_service() -> ReviewInsightsService:
     return ReviewInsightsService(provider=OllamaCloudProvider())
 
 
+def _create_default_conversation_responder() -> ConversationResponder:
+    """Memilih responder percakapan: deterministik berlabel saat DEMO_MODE=1, selain itu Ollama."""
+    if os.environ.get("REVIEW_INSIGHTS_DEMO_MODE") == "1":
+        return SimulatedConversationResponder()
+    return OllamaConversationResponder()
+
+
+def split_reply_into_deltas(reply_text: str) -> list[str]:
+    """Memecah jawaban menjadi minimal dua potongan teks untuk streaming progresif NDJSON."""
+    words = reply_text.split(" ")
+    if len(words) <= 1:
+        return [reply_text]
+    mid = max(1, len(words) // 2)
+    first_part = " ".join(words[:mid]) + " "
+    second_part = " ".join(words[mid:])
+    return [first_part, second_part]
+
+
 app = FastAPI(title="Product Review Insights API", version="0.2.0")
 # Izinkan browser frontend lokal mengirim POST JSON dari origin Vite yang ditetapkan.
 app.add_middleware(
@@ -206,7 +246,7 @@ app.state.insights_service = _create_default_insights_service()
 app.state.stream_events_fn = stream_review_insights_events
 # Penyimpanan demo process-local; sesi hilang ketika proses backend dimulai ulang.
 app.state.conversation_sessions = {}
-app.state.conversation_responder = OllamaConversationResponder()
+app.state.conversation_responder = _create_default_conversation_responder()
 SESSION_TTL = timedelta(minutes=30)
 
 
@@ -230,6 +270,64 @@ def get_conversation_responder(request: Request) -> ConversationResponder:
 def get_conversation_user_id() -> str:
     """Identitas tetap untuk demo lokal sampai aplikasi memiliki autentikasi."""
     return "local-demo-user"
+
+
+def _lookup_owned_session(
+    sessions: dict[str, ConversationSession],
+    session_id: str,
+    owner_id: str,
+    now: datetime,
+) -> ConversationSession:
+    """Memeriksa keberadaan, kepemilikan, dan masa berlaku sesi sebelum membuka stream/turn."""
+    session = sessions.get(session_id)
+    # Samakan respons ID tidak dikenal, kedaluwarsa, dan bukan milik pemanggil.
+    if session is None:
+        logger.info("Conversation lookup missed (unknown session_id=%s)", session_id)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation session not found.",
+        )
+    if session.owner_id != owner_id:
+        logger.info("Conversation lookup denied (owner mismatch session_id=%s)", session_id)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation session not found.",
+        )
+    if session.expires_at <= now:
+        del sessions[session_id]
+        logger.info("Conversation lookup missed (expired session_id=%s)", session_id)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation session not found.",
+        )
+    return session
+
+
+def _commit_conversation_turn(
+    session: ConversationSession,
+    *,
+    message: str,
+    reply_text: str,
+    topics: tuple[str, ...],
+    evidence_ids: tuple[str, ...],
+    summary: str | None,
+    now: datetime,
+    sessions: dict[str, ConversationSession],
+    session_id: str,
+) -> None:
+    """Menyimpan pasangan pesan dan working state setelah jawaban dan sitasi tervalidasi."""
+    session.history.extend(
+        [
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": reply_text},
+        ]
+    )
+    if topics:
+        session.active_topics = list(topics)
+        session.evidence_ids = list(evidence_ids)
+    session.summary = summary
+    session.expires_at = now + SESSION_TTL
+    sessions[session_id] = session
 
 
 def raise_insights_http_error(
@@ -385,27 +483,7 @@ def create_review_insights_conversation(
                 detail="context must not be sent after a conversation has started.",
             )
         session_id = body.session_id
-        session = sessions.get(session_id)
-        # Samakan respons ID tidak dikenal, kedaluwarsa, dan bukan milik pemanggil.
-        if session is None:
-            logger.info("Conversation lookup missed (unknown session_id=%s)", session_id)
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Conversation session not found.",
-            )
-        if session.owner_id != owner_id:
-            logger.info("Conversation lookup denied (owner mismatch session_id=%s)", session_id)
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Conversation session not found.",
-            )
-        if session.expires_at <= now:
-            del sessions[session_id]
-            logger.info("Conversation lookup missed (expired session_id=%s)", session_id)
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Conversation session not found.",
-            )
+        session = _lookup_owned_session(sessions, session_id, owner_id, now)
 
     context = prepare_conversation_context(session, body.message)
     # History dan working state baru ditulis setelah responder sukses membentuk reply.
@@ -424,18 +502,17 @@ def create_review_insights_conversation(
             session_id=session_id,
         )
 
-    session.history.extend(
-        [
-            {"role": "user", "content": body.message},
-            {"role": "assistant", "content": result.text},
-        ]
+    _commit_conversation_turn(
+        session,
+        message=body.message,
+        reply_text=result.text,
+        topics=result.topics,
+        evidence_ids=result.evidence_ids,
+        summary=context["summary"],
+        now=now,
+        sessions=sessions,
+        session_id=session_id,
     )
-    if result.topics:
-        session.active_topics = list(result.topics)
-        session.evidence_ids = list(result.evidence_ids)
-    session.summary = context["summary"]
-    session.expires_at = now + SESSION_TTL
-    sessions[session_id] = session
 
     return ConversationResponse(
         session_id=session_id,
@@ -443,3 +520,222 @@ def create_review_insights_conversation(
         topics=list(result.topics),
         source=result.source,
     )
+
+
+@app.post("/api/v1/review-insights/conversation/stream")
+async def stream_review_insights_conversation(
+    body: ConversationStreamRequest,
+    simulate: Literal[
+        "ok",
+        "fail_before_save",
+        "drop_after_save",
+        "foreign_citation",
+    ] = Query(
+        default="ok",
+        description="Mode simulasi uji stream chat: ok, fail_before_save, drop_after_save, atau foreign_citation.",
+    ),
+    delay_s: float = Query(
+        default=0.2,
+        ge=0.0,
+        le=2.0,
+        description="Jeda asinkron antar-delta stream chat dalam detik.",
+    ),
+    responder: ConversationResponder = Depends(get_conversation_responder),
+    owner_id: str = Depends(get_conversation_user_id),
+) -> StreamingResponse:
+    """Streaming follow-up chat NDJSON dengan validasi sitasi, kunci 409, dan retry aman."""
+    now = datetime.now(timezone.utc)
+    sessions = cast(
+        dict[str, ConversationSession],
+        app.state.conversation_sessions,
+    )
+    session_id = str(body.session_id)
+    turn_id = str(body.turn_id)
+
+    # 1. Periksa keberadaan, masa berlaku, dan kepemilikan sesi sebelum membuka stream (404).
+    session = _lookup_owned_session(sessions, session_id, owner_id, now)
+
+    # 2. Pastikan hanya ada satu pemrosesan aktif per sesi; tolak turn konkuren dengan HTTP 409.
+    if session.active_turn_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Sesi masih memproses giliran sebelumnya. Harap tunggu sebelum mencoba lagi.",
+        )
+
+    # 3. Tolak HTTP 409 jika turn_id yang sama digunakan untuk pesan yang berbeda.
+    existing_turn = session.turn_records.get(turn_id)
+    if existing_turn is not None and existing_turn.message != body.message:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="turn_id sudah digunakan untuk pertanyaan berbeda. Gunakan Retry pada pesan yang sama atau buat turn_id baru.",
+        )
+
+    # Pasang kunci sesi aktif sebelum StreamingResponse dimulai dan lepaskan di blok finally.
+    session.active_turn_id = turn_id
+
+    async def event_stream() -> AsyncIterator[str]:
+        try:
+            # 4. Idempotensi Retry: jika turn sudah berhasil disimpan, replay hasil tanpa memanggil responder lagi.
+            if existing_turn is not None and existing_turn.status == "succeeded":
+                yield json.dumps({"type": "start", "turn_id": turn_id}, ensure_ascii=False) + "\n"
+                for chunk in split_reply_into_deltas(existing_turn.reply):
+                    await asyncio.sleep(delay_s)
+                    yield json.dumps({"type": "delta", "text": chunk}, ensure_ascii=False) + "\n"
+                yield json.dumps(
+                    {
+                        "type": "done",
+                        "turn_id": turn_id,
+                        "supporting_review_ids": list(existing_turn.supporting_review_ids),
+                    },
+                    ensure_ascii=False,
+                ) + "\n"
+                return
+
+            yield json.dumps({"type": "start", "turn_id": turn_id}, ensure_ascii=False) + "\n"
+            context = prepare_conversation_context(session, body.message)
+
+            # Jalankan responder sinkron di threadpool agar tidak memblokir event loop async.
+            result = await asyncio.to_thread(responder.generate, context)
+
+            # Uji penolakan ID asing jika mode simulasi foreign_citation aktif.
+            candidate_ids = (
+                (*result.evidence_ids, "R99")
+                if simulate == "foreign_citation"
+                else result.evidence_ids
+            )
+            allowed_review_ids = {review.review_id for review in session.request.reviews}
+            supporting_review_ids = validate_conversation_citations(
+                candidate_ids,
+                allowed_review_ids,
+            )
+            deltas = split_reply_into_deltas(result.text)
+
+            # Simulasi 1: putus sebelum riwayat disimpan (tetap di luar riwayat final, status failed).
+            if simulate == "fail_before_save":
+                await asyncio.sleep(delay_s)
+                yield json.dumps({"type": "delta", "text": deltas[0]}, ensure_ascii=False) + "\n"
+                await asyncio.sleep(delay_s)
+                session.turn_records[turn_id] = StoredTurnRecord(
+                    turn_id=turn_id,
+                    message=body.message,
+                    status="failed",
+                )
+                yield json.dumps(
+                    {
+                        "type": "error",
+                        "message": "Stream terputus sebelum jawaban tersimpan. Silakan Retry.",
+                    },
+                    ensure_ascii=False,
+                ) + "\n"
+                return
+
+            # Simulasi 2: server sudah menyimpan jawaban final, tetapi koneksi putus sebelum event done terkirim.
+            if simulate == "drop_after_save":
+                _commit_conversation_turn(
+                    session,
+                    message=body.message,
+                    reply_text=result.text,
+                    topics=result.topics,
+                    evidence_ids=tuple(supporting_review_ids),
+                    summary=context["summary"],
+                    now=datetime.now(timezone.utc),
+                    sessions=sessions,
+                    session_id=session_id,
+                )
+                session.turn_records[turn_id] = StoredTurnRecord(
+                    turn_id=turn_id,
+                    message=body.message,
+                    status="succeeded",
+                    reply=result.text,
+                    supporting_review_ids=tuple(supporting_review_ids),
+                    topics=result.topics,
+                    source=result.source,
+                )
+                await asyncio.sleep(delay_s)
+                yield json.dumps({"type": "delta", "text": deltas[0]}, ensure_ascii=False) + "\n"
+                await asyncio.sleep(delay_s)
+                return
+
+            # Alur normal: kirim delta progresif, simpan turn final sebelum done, lalu tutup dengan done.
+            for chunk in deltas:
+                await asyncio.sleep(delay_s)
+                yield json.dumps({"type": "delta", "text": chunk}, ensure_ascii=False) + "\n"
+
+            _commit_conversation_turn(
+                session,
+                message=body.message,
+                reply_text=result.text,
+                topics=result.topics,
+                evidence_ids=tuple(supporting_review_ids),
+                summary=context["summary"],
+                now=datetime.now(timezone.utc),
+                sessions=sessions,
+                session_id=session_id,
+            )
+            session.turn_records[turn_id] = StoredTurnRecord(
+                turn_id=turn_id,
+                message=body.message,
+                status="succeeded",
+                reply=result.text,
+                supporting_review_ids=tuple(supporting_review_ids),
+                topics=result.topics,
+                source=result.source,
+            )
+            yield json.dumps(
+                {
+                    "type": "done",
+                    "turn_id": turn_id,
+                    "supporting_review_ids": supporting_review_ids,
+                },
+                ensure_ascii=False,
+            ) + "\n"
+        except asyncio.CancelledError:
+            # Jika pengguna menekan Stop sebelum jawaban tersimpan, catat failed agar Retry aman.
+            if session.turn_records.get(turn_id) is None:
+                session.turn_records[turn_id] = StoredTurnRecord(
+                    turn_id=turn_id,
+                    message=body.message,
+                    status="failed",
+                )
+            raise
+        except (RateLimitExceededError, ProviderFallbackError, InvalidCandidateOutputError) as exc:
+            logger.warning(
+                "Conversation stream failed | session_id=%s turn_id=%s error_type=%s detail=%s",
+                session_id,
+                turn_id,
+                type(exc).__name__,
+                str(exc),
+            )
+            session.turn_records[turn_id] = StoredTurnRecord(
+                turn_id=turn_id,
+                message=body.message,
+                status="failed",
+            )
+            safe_message = (
+                "Sitasi atau respons AI tidak valid terhadap ulasan sesi."
+                if isinstance(exc, InvalidCandidateOutputError)
+                else "Layanan AI sementara terhenti. Silakan Retry."
+            )
+            yield json.dumps({"type": "error", "message": safe_message}, ensure_ascii=False) + "\n"
+        except Exception as exc:
+            logger.error(
+                "Unexpected conversation stream error | session_id=%s turn_id=%s error_type=%s",
+                session_id,
+                turn_id,
+                type(exc).__name__,
+            )
+            session.turn_records[turn_id] = StoredTurnRecord(
+                turn_id=turn_id,
+                message=body.message,
+                status="failed",
+            )
+            yield json.dumps(
+                {"type": "error", "message": "Stream terputus. Silakan coba lagi."},
+                ensure_ascii=False,
+            ) + "\n"
+        finally:
+            # Selalu lepaskan status aktif agar sesi tidak terkunci setelah selesai/gagal/dibatalkan.
+            if session.active_turn_id == turn_id:
+                session.active_turn_id = None
+
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson")

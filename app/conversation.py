@@ -4,7 +4,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol, TypedDict
+from typing import Literal, Protocol, TypedDict
 from uuid import uuid4
 
 # Gunakan logger uvicorn.error agar log diagnosa langsung tampil di terminal server.
@@ -112,6 +112,19 @@ HANDSON11_FACILITY_TOPICS: list[AvailableTopic] = [
 
 
 @dataclass
+class StoredTurnRecord:
+    """Status dan hasil giliran chat per (session_id, turn_id) untuk retry idempoten."""
+
+    turn_id: str
+    message: str
+    status: Literal["succeeded", "failed"]
+    reply: str = ""
+    supporting_review_ids: tuple[str, ...] = ()
+    topics: tuple[str, ...] = ()
+    source: str | None = None
+
+
+@dataclass
 class ConversationSession:
     """State satu sesi; seluruh data tetap terikat ke pemilik di penyimpanan lokal."""
 
@@ -124,6 +137,31 @@ class ConversationSession:
     active_topics: list[str] = field(default_factory=list)
     evidence_ids: list[str] = field(default_factory=list)
     summary: str | None = None
+    # Kunci giliran aktif agar satu sesi hanya memproses satu turn dalam satu waktu (409).
+    active_turn_id: str | None = None
+    # Catat hasil turn per turn_id agar Retry aman tanpa duplikasi atau panggilan ulang.
+    turn_records: dict[str, StoredTurnRecord] = field(default_factory=dict)
+
+
+def validate_conversation_citations(
+    evidence_ids: tuple[str, ...] | list[str],
+    allowed_review_ids: set[str],
+) -> list[str]:
+    """Pastikan seluruh ID sitasi pada event done berasal dari ulasan sesi."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_id in evidence_ids:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise InvalidCandidateOutputError("Citation IDs must be non-empty strings.")
+        rid = raw_id.strip()
+        if rid not in allowed_review_ids:
+            raise InvalidCandidateOutputError(
+                f"Citation review_id '{rid}' does not exist in session reviews."
+            )
+        if rid not in seen:
+            seen.add(rid)
+            cleaned.append(rid)
+    return cleaned
 
 
 def prepare_conversation_context(
@@ -407,5 +445,68 @@ class OllamaConversationResponder:
             text=reply.strip(),
             topics=names,
             source=source,
+            evidence_ids=evidence_ids,
+        )
+
+
+class SimulatedConversationResponder:
+    """Pembalas deterministik berlabel untuk demo lokal tanpa API key (mengikuti context sesi)."""
+
+    def generate(self, context: ConversationContext) -> ConversationReply:
+        message = context["current_message"]["content"].strip()
+        lowered = message.casefold()
+        probe_tokens = {"tes", "test", "testing", "coba", "cek", "halo", "hai", "hi", "hello"}
+        tokens = re.findall(r"\w+", lowered)
+        if tokens and all(token in probe_tokens for token in tokens):
+            return ConversationReply(text="pertanyaan tidak sesuai")
+
+        product_topics = [
+            topic
+            for topic in context["available_topics"]
+            if topic["source"] == "product_reviews"
+        ]
+        # 1. Cocokkan nama tema yang disebut eksplisit pada pesan pengguna.
+        matched = [
+            topic for topic in product_topics if topic["name"].casefold() in lowered
+        ]
+        # 2. Jika tidak disebut eksplisit namun merujuk tema aktif ("tema itu", "ulasan mana", dll.), gunakan active_topics.
+        followup_markers = ("tema itu", "tersebut", "ulasan mana", "yang mendukung", "itu")
+        if not matched and any(marker in lowered for marker in followup_markers):
+            active_names = {name.casefold() for name in context["active_state"]["active_topics"]}
+            matched = [
+                topic for topic in product_topics if topic["name"].casefold() in active_names
+            ]
+
+        # 3. Jika rujukan belum jelas, minta klarifikasi dengan daftar sitasi kosong.
+        if not matched:
+            available_names = ", ".join(topic["name"] for topic in product_topics) or "tersedia"
+            return ConversationReply(
+                text=(
+                    "Referensi tema belum jelas. Mohon sebutkan tema yang ingin "
+                    f"dijelaskan (misalnya: {available_names})."
+                ),
+                topics=(),
+                source=None,
+                evidence_ids=(),
+            )
+
+        selected = matched[0]
+        evidence_ids = tuple(item["evidence_id"] for item in selected["evidence"])
+        if any(marker in lowered for marker in ("ulasan mana", "yang mendukung", "bukti", "mana saja")):
+            reply_text = (
+                f"Tema {selected['name']} didukung oleh {len(evidence_ids)} ulasan "
+                f"({', '.join(evidence_ids)}). Buka sitasi yang dirujuk untuk membaca "
+                "isi ulasan aslinya."
+            )
+        else:
+            reply_text = (
+                f"[Mode Demo] Tema {selected['name']} merangkum masukan pada ulasan "
+                f"{', '.join(evidence_ids)}. Buka sitasi ulasan untuk memeriksa konteksnya."
+            )
+
+        return ConversationReply(
+            text=reply_text,
+            topics=(selected["name"],),
+            source="product_reviews",
             evidence_ids=evidence_ids,
         )
